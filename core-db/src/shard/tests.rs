@@ -1,11 +1,13 @@
-use std::{env, io::Write, path::Path, process::Stdio, time::Duration};
+use std::{env, io::Write, path::Path, pin::pin, process::Stdio, sync::Arc, time::Duration};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
     process::Command,
+    sync::oneshot,
     time::timeout,
 };
 
@@ -73,6 +75,124 @@ async fn failed_upgrade_preserves_the_legacy_table() {
     assert_eq!(
         table.get(b"z".as_slice()).unwrap().unwrap().value(),
         b"\xff"
+    );
+}
+
+#[tokio::test]
+async fn rejects_an_incompatible_items_table() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    let items = MultimapTableDefinition::<&str, &str>::new("items");
+    let database = Database::create(&path).unwrap();
+    let transaction = database.begin_write().unwrap();
+    transaction.open_multimap_table(items).unwrap();
+    transaction.commit().unwrap();
+    drop(database);
+
+    let error = Shard::open(&path).await.err().expect("incompatible schema");
+    assert!(error.to_string().contains("multimap"));
+    let database = Database::open(&path).unwrap();
+    assert!(
+        database
+            .begin_read()
+            .unwrap()
+            .open_multimap_table(items)
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn reports_when_a_blocking_storage_task_panics() {
+    let result = super::run_blocking(|| -> Result<(), _> { panic!("storage task panic") }).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("storage task panic")
+    );
+}
+
+#[tokio::test]
+async fn rejects_unrepresentable_legacy_keys() {
+    for (key, expected) in [
+        (b"\xff".as_slice(), "invalid UTF-8"),
+        (b"".as_slice(), "Partition key must contain"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shard.db");
+        seed_legacy(&path, &[(key, b"value")]);
+        let error = Shard::open(&path).await.err().expect("invalid legacy key");
+        assert!(error.to_string().contains(expected));
+        let database = Database::open(&path).unwrap();
+        let table = database.begin_read().unwrap().open_table(LEGACY).unwrap();
+        assert_eq!(table.get(key).unwrap().unwrap().value(), b"value");
+    }
+}
+
+#[tokio::test]
+async fn reports_storage_failures_for_all_dynamodb_item_operations() {
+    let dir = tempdir().unwrap();
+    let shard = Shard::open(dir.path().join("shard.db")).await.unwrap();
+    let transaction = shard.database.begin_write().unwrap();
+    transaction.delete_table(super::ITEMS).unwrap();
+    let incompatible = MultimapTableDefinition::<&str, &str>::new("items");
+    transaction.open_multimap_table(incompatible).unwrap();
+    transaction.commit().unwrap();
+
+    let shard = Arc::new(shard);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, shutdown) = oneshot::channel();
+    let signal = pin!(async {
+        shutdown.await.unwrap();
+        Ok(())
+    });
+    let server = crate::serve(
+        shard.clone(),
+        Box::new(move |cx| listener.poll_accept(cx)),
+        signal,
+    );
+    let client = async {
+        for (operation, field) in [
+            ("GetItem", "Key"),
+            ("PutItem", "Item"),
+            ("DeleteItem", "Key"),
+        ] {
+            let body =
+                json!({"TableName": "dynamite", field: {"key": {"S": "example"}}}).to_string();
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nX-Amz-Target: DynamoDB_20120810.{operation}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(
+                headers.starts_with("HTTP/1.1 500"),
+                "{operation}: {headers}"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap()["__type"],
+                "InternalServerError"
+            );
+        }
+        stop.send(()).unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(
+        shard
+            .database
+            .begin_read()
+            .unwrap()
+            .open_multimap_table(incompatible)
+            .is_ok()
     );
 }
 

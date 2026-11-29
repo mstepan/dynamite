@@ -1,0 +1,27 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.137,cargo-llvm-cov@0.9.1
+      - name: Require 100% line and region coverage
+        run: >-
+          cargo llvm-cov nextest --workspace --locked --no-cfg-coverage
+          --fail-uncovered-lines 0 --fail-uncovered-regions 0 --show-missing-lines

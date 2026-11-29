@@ -6,14 +6,19 @@ mod tests;
 use std::{path::Path, sync::Arc};
 
 use protocol::{KEY_ATTRIBUTE, VALUE_ATTRIBUTE};
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableError, WriteTransaction,
+};
 use tokio::task::spawn_blocking;
 
-use crate::dynamodb::{InvalidItem, Item, StringAttribute, validate_item};
+use crate::dynamodb::{InvalidItem, Item, StringAttribute, encode_item, validate_item};
 
 const ITEMS: TableDefinition<&[u8], &str> = TableDefinition::new("items");
 const LEGACY_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("items");
 const ARCHIVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("legacy_items");
+
+type StorageError = Box<dyn std::error::Error + Send + Sync>;
+type StorageResult<T> = Result<T, StorageError>;
 
 /// An open, durable key-value shard. Call its async methods from a Tokio runtime.
 ///
@@ -27,30 +32,15 @@ impl Shard {
     /// Opens or creates a shard at `path`.
     pub(super) async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_owned();
-        let database = run_blocking(move || {
-            let database = Database::create(path)?;
-            let mut transaction = database.begin_write()?;
-            transaction.set_durability(Durability::Immediate)?;
-            match transaction.open_table(ITEMS) {
-                Ok(_) => {}
-                Err(TableError::TableTypeMismatch(_)) => {
-                    transaction.rename_table(transaction.open_table(LEGACY_ITEMS)?, ARCHIVE)?;
-                    let archive = transaction.open_table(ARCHIVE)?;
-                    let mut items = transaction.open_table(ITEMS)?;
-                    for row in archive.iter()? {
-                        let (key, value) = row?;
-                        let item = legacy_item(key.value(), value.value())?;
-                        items.insert(key.value(), serde_json::to_string(&item)?.as_str())?;
-                    }
-                }
-                Err(error) => return Err(error.into()),
-            }
-            transaction.commit()?;
-            Ok(database)
+        run_blocking(move || {
+            Database::create(path)
+                .map_err(StorageError::from)
+                .and_then(|database| {
+                    write_transaction(&database, initialize_items).map(|()| database)
+                })
         })
-        .await?;
-
-        Ok(Self {
+        .await
+        .map(|database| Self {
             database: Arc::new(database),
         })
     }
@@ -59,8 +49,7 @@ impl Shard {
     pub(super) async fn put(&self, key: &[u8], value: &str) -> Result<(), Error> {
         let value = value.to_owned();
         self.write(key, move |table, key| {
-            table.insert(key, value.as_str())?;
-            Ok(())
+            table.insert(key, value.as_str()).map(|_| ())
         })
         .await
     }
@@ -70,42 +59,91 @@ impl Shard {
         let database = Arc::clone(&self.database);
         let key = key.to_vec();
         run_blocking(move || {
-            let transaction = database.begin_read()?;
-            let table = transaction.open_table(ITEMS)?;
-            Ok(table
-                .get(key.as_slice())?
-                .map(|value| value.value().to_owned()))
+            database
+                .begin_read()
+                .map_err(StorageError::from)
+                .and_then(|transaction| transaction.open_table(ITEMS).map_err(StorageError::from))
+                .and_then(|table| {
+                    table
+                        .get(key.as_slice())
+                        .map(|result| result.map(|value| value.value().to_owned()))
+                        .map_err(StorageError::from)
+                })
         })
         .await
     }
 
     /// Durably removes `key`. An absent key also returns success.
     pub(super) async fn delete(&self, key: &[u8]) -> Result<(), Error> {
-        self.write(key, |table, key| {
-            table.remove(key)?;
-            Ok(())
-        })
-        .await
+        self.write(key, |table, key| table.remove(key).map(|_| ()))
+            .await
     }
 
     async fn write(
         &self,
         key: &[u8],
-        mutate: impl FnOnce(&mut redb::Table<'_, &[u8], &str>, &[u8]) -> Result<(), redb::Error>
+        mutate: impl FnOnce(&mut redb::Table<'_, &[u8], &str>, &[u8]) -> Result<(), redb::StorageError>
         + Send
         + 'static,
     ) -> Result<(), Error> {
         let database = Arc::clone(&self.database);
         let key = key.to_vec();
         run_blocking(move || {
-            let mut transaction = database.begin_write()?;
-            transaction.set_durability(Durability::Immediate)?;
-            mutate(&mut transaction.open_table(ITEMS)?, &key)?;
-            transaction.commit()?;
-            Ok(())
+            write_transaction(&database, |transaction| {
+                transaction
+                    .open_table(ITEMS)
+                    .map_err(StorageError::from)
+                    .and_then(|mut table| mutate(&mut table, &key).map_err(StorageError::from))
+            })
         })
         .await
     }
+}
+
+fn write_transaction(
+    database: &Database,
+    update: impl FnOnce(&WriteTransaction) -> StorageResult<()>,
+) -> StorageResult<()> {
+    // redb defaults to immediate durability for every write transaction.
+    database
+        .begin_write()
+        .map_err(StorageError::from)
+        .and_then(|transaction| {
+            update(&transaction).and_then(|()| transaction.commit().map_err(StorageError::from))
+        })
+}
+
+fn initialize_items(transaction: &WriteTransaction) -> StorageResult<()> {
+    match transaction.open_table(ITEMS) {
+        Ok(_) => Ok(()),
+        Err(TableError::TableTypeMismatch(_)) => migrate_items(transaction),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn migrate_items(transaction: &WriteTransaction) -> StorageResult<()> {
+    transaction
+        .open_table(LEGACY_ITEMS)
+        .and_then(|legacy| transaction.rename_table(legacy, ARCHIVE))
+        .and_then(|()| transaction.open_table(ARCHIVE))
+        .and_then(|archive| transaction.open_table(ITEMS).map(|items| (archive, items)))
+        .map_err(StorageError::from)
+        .and_then(|(archive, mut items)| {
+            archive
+                .iter()
+                .map_err(StorageError::from)
+                .and_then(|mut rows| {
+                    rows.try_for_each(|row| {
+                        row.map_err(StorageError::from).and_then(|(key, value)| {
+                            let item = legacy_item(key.value(), value.value())?;
+                            items
+                                .insert(key.value(), encode_item(&item).as_str())
+                                .map(|_| ())
+                                .map_err(StorageError::from)
+                        })
+                    })
+                })
+        })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,13 +173,13 @@ fn legacy_item(key: &[u8], value: &[u8]) -> Result<Item, LegacyError> {
 /// A failure in the shard's storage or blocking task.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(super) struct Error(#[source] Box<dyn std::error::Error + Send + Sync>);
+pub(super) struct Error(#[source] StorageError);
 
 async fn run_blocking<T: Send + 'static>(
-    operation: impl FnOnce() -> Result<T, Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+    operation: impl FnOnce() -> StorageResult<T> + Send + 'static,
 ) -> Result<T, Error> {
     spawn_blocking(operation)
         .await
-        .map_err(|error| Error(Box::new(error)))?
-        .map_err(Error)
+        .map_err(|error| Error(Box::new(error)))
+        .and_then(|result| result.map_err(Error))
 }

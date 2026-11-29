@@ -21,6 +21,10 @@ pub(super) enum StringAttribute {
     S(String),
 }
 
+pub(super) fn encode_item(item: &Item) -> String {
+    serde_json::to_string(item).expect("string attributes serialize to JSON")
+}
+
 #[derive(Default, Deserialize)]
 #[serde(try_from = "String")]
 struct NoReturn;
@@ -207,25 +211,40 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
             let request: PutItem = decode(&body)?;
             check_table(&request.table_name)?;
             let key = validate_item(&request.item)?;
-            let item = serde_json::to_string(&request.item).map_err(internal)?;
-            shard.put(key.as_bytes(), &item).await.map_err(internal)?;
+            let item = encode_item(&request.item);
+            shard
+                .put(key.as_bytes(), &item)
+                .await
+                .map_err(internal)
+                .map(|()| json!({}))
         }
         Some("DynamoDB_20120810.GetItem") => {
             let request: GetItem = decode(&body)?;
             check_table(&request.table_name)?;
             let key = validate_key(&request.key)?;
-            if let Some(item) = shard.get(key.as_bytes()).await.map_err(internal)? {
-                let item: Value = serde_json::from_str(&item).map_err(internal)?;
-                return Ok(json!({"Item": item}));
-            }
+            shard
+                .get(key.as_bytes())
+                .await
+                .map_err(internal)
+                .and_then(|item| {
+                    if let Some(item) = item {
+                        let item: Value = serde_json::from_str(&item).map_err(internal)?;
+                        Ok(json!({"Item": item}))
+                    } else {
+                        Ok(json!({}))
+                    }
+                })
         }
         Some("DynamoDB_20120810.DeleteItem") => {
             let request: DeleteItem = decode(&body)?;
             check_table(&request.table_name)?;
             let key = validate_key(&request.key)?;
-            shard.delete(key.as_bytes()).await.map_err(internal)?;
+            shard
+                .delete(key.as_bytes())
+                .await
+                .map_err(internal)
+                .map(|()| json!({}))
         }
-        _ => return Err(ApiError::UnknownOperation),
+        _ => Err(ApiError::UnknownOperation),
     }
-    Ok(json!({}))
 }

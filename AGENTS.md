@@ -18,4 +18,5 @@
 - Use rustfmt for formatting (`cargo fmt --all`) and check formatting with `cargo fmt --all --check`.
 - Use Clippy for static analysis with `cargo clippy --workspace --locked --all-targets -- -D warnings`.
 - Use cargo-nextest for test runs. Run the full suite with `cargo nextest run --workspace --locked`.
+- Before completing every AI-assisted change, require 100% production line and region coverage. Run `cargo llvm-cov nextest --workspace --locked --no-cfg-coverage --fail-uncovered-lines 0 --fail-uncovered-regions 0 --show-missing-lines` and require it to pass.
 - Keep the process restart test when changing persistence or the point at which a mutation returns success.

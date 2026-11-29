@@ -7,7 +7,7 @@ use protocol::{KEY_ATTRIBUTE, VALUE_ATTRIBUTE};
 
 #[derive(Parser)]
 #[command(about = "Read item commands from stdin and send them to Dynamite or AWS DynamoDB")]
-pub(super) struct StartupArgs {
+pub(super) struct CliStartupArgs {
     /// Use a different local loopback address (default: 127.0.0.1:7345).
     #[arg(long, conflicts_with = "aws")]
     pub(super) addr: Option<SocketAddr>,

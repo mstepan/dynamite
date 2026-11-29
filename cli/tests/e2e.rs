@@ -171,17 +171,22 @@ async fn cli_and_sdk_share_the_table() {
         .await
         .unwrap();
 
+    let key = "x".repeat(2049);
     let input = format!(
-        "get no-value\nput {} invalid\nget from-sdk\nput from-sdk new value\nexit\n",
-        "x".repeat(2049)
+        " \nget no-value\nput {key} invalid\nget {key}\ndelete {key}\nget from-sdk\nput from-sdk new value\nexit\n"
     );
     let output = run_cli(addr, input.as_bytes()).await;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SDK value\nOK\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("string `value`"));
-    assert!(stderr.contains("PutItem failed"));
-    assert!(stderr.contains("ValidationException"));
+    for operation in ["PutItem failed", "GetItem failed", "DeleteItem failed"] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(operation) && line.contains("ValidationException"))
+        );
+    }
 
     let item = client
         .get_item()
@@ -205,6 +210,33 @@ async fn cli_and_sdk_share_the_table() {
         .into_service_error();
     assert!(error.is_resource_not_found_exception());
     stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn cli_reports_invalid_utf8_on_stdin() {
+    let output = run_cli("127.0.0.1:1".parse().unwrap(), b"\xff\n").await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not read command"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_reports_a_broken_help_output_pipe() {
+    let mut child = cli("127.0.0.1:1".parse().unwrap()).spawn().unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"help\nexit\n")
+        .await
+        .unwrap();
+    let output = timeout(DEADLINE, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Broken pipe"));
 }
 
 #[tokio::test]

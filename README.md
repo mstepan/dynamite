@@ -16,6 +16,16 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo nextest run --workspace --locked
 ```
 
+Install [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) to run the workspace's coverage check. The pinned Rust toolchain includes the matching LLVM tools.
+
+```sh
+cargo install cargo-llvm-cov --version 0.9.1 --locked
+cargo llvm-cov nextest --workspace --locked --no-cfg-coverage \
+  --fail-uncovered-lines 0 --fail-uncovered-regions 0 --show-missing-lines
+```
+
+The coverage check fails if any instrumented production line or region is uncovered. GitHub Actions runs the same check on pushes and pull requests targeting `main`.
+
 ## Run a local shard
 
 Start the shard in one terminal. It opens or creates `shard.db` and listens at `http://127.0.0.1:7345`.

@@ -12,7 +12,7 @@ use protocol::{DEFAULT_ADDR, TABLE_NAME};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args = command::StartupArgs::parse();
+    let args = command::CliStartupArgs::parse();
     let table = args.table.as_deref().unwrap_or(TABLE_NAME);
     let client = if args.aws {
         let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
