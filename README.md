@@ -34,10 +34,20 @@ Start the shard in one terminal. It opens or creates `shard.db` and listens at `
 cargo run --bin dynamite-shard -- shard.db
 ```
 
+A fresh shard has no tables. Create a table with the AWS CLI or SDK before using it. For the interactive text client, create a table with a String partition key named `key`. The AWS CLI command below uses a local endpoint and dummy credentials.
+
+```sh
+AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1 \
+  aws dynamodb create-table --endpoint-url http://127.0.0.1:7345 \
+  --table-name examples --billing-mode PAY_PER_REQUEST \
+  --attribute-definitions AttributeName=key,AttributeType=S \
+  --key-schema AttributeName=key,KeyType=HASH
+```
+
 Connect from another terminal and enter one command per line.
 
 ```sh
-cargo run --bin dynamite-cli
+cargo run --bin dynamite-cli -- --table examples
 ```
 
 ```text
@@ -54,11 +64,13 @@ To use a different loopback address, pass `--listen` to `dynamite-shard` and `--
 
 ## Connect with the AWS SDK for Rust
 
-Dynamite provides one preconfigured table named `dynamite` with a string partition key named `key`. This milestone supports unconditional `PutItem`, `GetItem`, and `DeleteItem` with string attributes. The CLI stores its text in the string attribute `value`. Table creation, discovery, and DynamoDB expressions are future milestones.
-
+Dynamite supports `CreateTable`, `DescribeTable`, `ListTables`, `DeleteTable`, and unconditional `PutItem`, `GetItem`, and `DeleteItem`. A table has a partition key and may have a sort key. Each can be String, Number, or Binary. The example creates a table with a String partition key and a Number sort key, then writes an item.
 ```rust
 use aws_sdk_dynamodb::{Client, Config, config::{BehaviorVersion, Credentials, Region}};
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+    ScalarAttributeType,
+};
 
 let client = Client::from_conf(
     Config::builder()
@@ -68,30 +80,43 @@ let client = Client::from_conf(
         .endpoint_url("http://127.0.0.1:7345")
         .build(),
 );
-let reply = client.get_item()
-    .table_name("dynamite")
-    .key("key", AttributeValue::S("user:42".into()))
-    .send()
-    .await?;
+client.create_table()
+    .table_name("events")
+    .billing_mode(BillingMode::PayPerRequest)
+    .key_schema(KeySchemaElement::builder()
+        .attribute_name("account").key_type(KeyType::Hash).build()?)
+    .key_schema(KeySchemaElement::builder()
+        .attribute_name("sequence").key_type(KeyType::Range).build()?)
+    .attribute_definitions(AttributeDefinition::builder()
+        .attribute_name("account").attribute_type(ScalarAttributeType::S).build()?)
+    .attribute_definitions(AttributeDefinition::builder()
+        .attribute_name("sequence").attribute_type(ScalarAttributeType::N).build()?)
+    .send().await?;
+
+client.put_item()
+    .table_name("events")
+    .item("account", AttributeValue::S("user:42".into()))
+    .item("sequence", AttributeValue::N("1".into()))
+    .item("message", AttributeValue::S("created".into()))
+    .send().await?;
 ```
 
-The local endpoint relies on loopback access and accepts dummy credentials. To use the CLI with AWS, select an existing table whose entire primary key is the string partition key `key`. The CLI uses the standard AWS region and credential configuration. Omitting `--table` selects `dynamite`.
+The local endpoint relies on loopback access and accepts dummy credentials. To use the CLI with AWS, select an existing table whose entire primary key is the string partition key `key`. The CLI uses the standard AWS region and credential configuration. In AWS mode, omitting `--table` selects `dynamite`.
 
 ```sh
 cargo run --bin dynamite-cli -- --aws --table my-table
 ```
 
-## Upgrade an existing shard file
+## Shard file compatibility
 
-Back up the file before first opening it with the HTTP shard. The upgrade converts legacy UTF-8 key-value records to `key` and `value` string attributes in one durable transaction. An incompatible record aborts the upgrade and leaves the original records available. To run the old shard binary again, restore a pre-upgrade backup.
+Start this version with a new file. Open shard files from older versions with the binary that created them.
 
 ## Workspace
 
 - [`core-db`](core-db/) runs the shard server and owns its storage.
 - [`cli`](cli/) runs the interactive client.
-- [`protocol`](protocol/) defines the default address and table schema names shared by both binaries.
 
-Successful `put` and `delete` calls return after the storage transaction commits durably. The storage crash-recovery test kills a writer after it acknowledges mutations. The end-to-end test runs both binaries, restarts the shard, and verifies persistence through the CLI.
+Successful table and item mutations return after the storage transaction commits durably. The storage crash-recovery test kills a writer after it acknowledges mutations. The end-to-end test runs both binaries, restarts the shard, and verifies persistence through the CLI.
 
 ## Architecture direction
 
@@ -101,4 +126,5 @@ Future milestones will explore Raft for per-shard replication, a consistent hash
 - [Local shard CLI design](docs/superpowers/specs/2026-11-29-local-shard-cli-design.md)
 - [Shard and client workspace design](docs/superpowers/specs/2026-11-29-shard-client-workspace-design.md)
 - [DynamoDB item API design](docs/superpowers/specs/2026-11-29-dynamodb-item-api-design.md)
+- [Named tables on a single shard](docs/superpowers/specs/2026-11-29-single-shard-tables-design.md)
 - [DynamoDB paper](https://www.usenix.org/system/files/atc22-elhemali.pdf)

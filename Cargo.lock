@@ -646,11 +646,11 @@ name = "core-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "http-body-util",
  "hyper 1.13.0",
  "hyper-util",
- "protocol",
  "redb",
  "serde",
  "serde_json",
@@ -774,7 +774,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
  "clap",
- "protocol",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1413,10 +1412,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "protocol"
-version = "0.1.0"
 
 [[package]]
 name = "quote"

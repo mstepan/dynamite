@@ -1,6 +1,10 @@
 mod command;
 
-use std::{io, ops::ControlFlow};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    ops::ControlFlow,
+};
 
 use anyhow::{Context, Result, ensure};
 use aws_sdk_dynamodb::{
@@ -8,12 +12,14 @@ use aws_sdk_dynamodb::{
     config::{BehaviorVersion, Credentials, Region},
 };
 use clap::Parser;
-use protocol::{DEFAULT_ADDR, TABLE_NAME};
+
+const DEFAULT_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7345));
+const AWS_DEFAULT_TABLE: &str = "dynamite";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = command::CliStartupArgs::parse();
-    let table = args.table.as_deref().unwrap_or(TABLE_NAME);
+    let table = args.table.as_deref().unwrap_or(AWS_DEFAULT_TABLE);
     let client = if args.aws {
         let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
         eprintln!("Using AWS DynamoDB table {table}. Type help for commands.");

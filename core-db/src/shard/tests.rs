@@ -1,4 +1,4 @@
-use std::{env, io::Write, path::Path, pin::pin, process::Stdio, sync::Arc, time::Duration};
+use std::{env, io::Write, pin::pin, process::Stdio, sync::Arc, time::Duration};
 
 use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition};
 use serde_json::{Value, json};
@@ -14,67 +14,66 @@ use tokio::{
 use super::Shard;
 
 const LEGACY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("items");
+const PREVIOUS: TableDefinition<&[u8], &str> = TableDefinition::new("items");
+const TABLE: &str = "records";
 
-fn seed_legacy(path: &Path, rows: &[(&[u8], &[u8])]) {
-    let database = Database::create(path).unwrap();
+fn text_table() -> crate::dynamodb::Table {
+    serde_json::from_value(json!({
+        "key": {"partition": {"name": "key", "scalar": "S"}, "sort": null},
+        "billing": "OnDemand"
+    }))
+    .unwrap()
+}
+
+fn key(value: &str) -> crate::dynamodb::Item {
+    serde_json::from_value(json!({"key": {"S": value}})).unwrap()
+}
+
+fn item(key: &str, value: &str) -> crate::dynamodb::Item {
+    serde_json::from_value(json!({"key": {"S": key}, "value": {"S": value}})).unwrap()
+}
+
+#[tokio::test]
+async fn rejects_older_formats_without_changing_their_items() {
+    let dir = tempdir().unwrap();
+    let old = dir.path().join("legacy.db");
+    let previous = dir.path().join("previous.db");
+    let key = b"name".as_slice();
+
+    let database = Database::create(&old).unwrap();
     let transaction = database.begin_write().unwrap();
-    {
-        let mut table = transaction.open_table(LEGACY).unwrap();
-        for &(key, value) in rows {
-            table.insert(key, value).unwrap();
-        }
-    }
+    transaction
+        .open_table(LEGACY)
+        .unwrap()
+        .insert(key, b"Ada".as_slice())
+        .unwrap();
     transaction.commit().unwrap();
-}
-
-#[tokio::test]
-async fn upgrades_legacy_items_once() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("shard.db");
-    seed_legacy(&path, &[(b"name", b"Ada")]);
-
-    let shard = Shard::open(&path).await.unwrap();
-    let item = shard.get(b"name").await.unwrap().unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&item).unwrap(),
-        json!({"key": {"S": "name"}, "value": {"S": "Ada"}}),
-    );
-    shard.delete(b"name").await.unwrap();
-    drop(shard);
-
-    let database = Database::open(&path).unwrap();
-    assert!(matches!(
-        database.begin_read().unwrap().open_table(LEGACY),
-        Err(redb::TableError::TableTypeMismatch(_))
-    ));
     drop(database);
-    assert!(
-        Shard::open(&path)
-            .await
-            .unwrap()
-            .get(b"name")
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
 
-#[tokio::test]
-async fn failed_upgrade_preserves_the_legacy_table() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("shard.db");
-    seed_legacy(&path, &[(b"a", b"valid"), (b"z", b"\xff")]);
+    let database = Database::create(&previous).unwrap();
+    let transaction = database.begin_write().unwrap();
+    transaction
+        .open_table(PREVIOUS)
+        .unwrap()
+        .insert(key, r#"{"key":{"S":"name"}}"#)
+        .unwrap();
+    transaction.commit().unwrap();
+    drop(database);
 
-    assert!(Shard::open(&path).await.is_err());
-    let database = Database::open(&path).unwrap();
+    for path in [&old, &previous] {
+        assert!(matches!(
+            Shard::open(path).await,
+            Err(super::Error::UnsupportedFormat)
+        ));
+    }
+    let database = Database::open(old).unwrap();
     let table = database.begin_read().unwrap().open_table(LEGACY).unwrap();
+    assert_eq!(table.get(key).unwrap().unwrap().value(), b"Ada");
+    let database = Database::open(previous).unwrap();
+    let table = database.begin_read().unwrap().open_table(PREVIOUS).unwrap();
     assert_eq!(
-        table.get(b"a".as_slice()).unwrap().unwrap().value(),
-        b"valid"
-    );
-    assert_eq!(
-        table.get(b"z".as_slice()).unwrap().unwrap().value(),
-        b"\xff"
+        table.get(key).unwrap().unwrap().value(),
+        r#"{"key":{"S":"name"}}"#
     );
 }
 
@@ -90,7 +89,7 @@ async fn rejects_an_incompatible_items_table() {
     drop(database);
 
     let error = Shard::open(&path).await.err().expect("incompatible schema");
-    assert!(error.to_string().contains("multimap"));
+    assert!(matches!(error, super::Error::UnsupportedFormat));
     let database = Database::open(&path).unwrap();
     assert!(
         database
@@ -113,29 +112,15 @@ async fn reports_when_a_blocking_storage_task_panics() {
 }
 
 #[tokio::test]
-async fn rejects_unrepresentable_legacy_keys() {
-    for (key, expected) in [
-        (b"\xff".as_slice(), "invalid UTF-8"),
-        (b"".as_slice(), "Partition key must contain"),
-    ] {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("shard.db");
-        seed_legacy(&path, &[(key, b"value")]);
-        let error = Shard::open(&path).await.err().expect("invalid legacy key");
-        assert!(error.to_string().contains(expected));
-        let database = Database::open(&path).unwrap();
-        let table = database.begin_read().unwrap().open_table(LEGACY).unwrap();
-        assert_eq!(table.get(key).unwrap().unwrap().value(), b"value");
-    }
-}
-
-#[tokio::test]
-async fn reports_storage_failures_for_all_dynamodb_item_operations() {
+async fn reports_storage_failures_for_item_operations_and_listing() {
     let dir = tempdir().unwrap();
     let shard = Shard::open(dir.path().join("shard.db")).await.unwrap();
+    shard.create("dynamite".into(), text_table()).await.unwrap();
     let transaction = shard.database.begin_write().unwrap();
-    transaction.delete_table(super::ITEMS).unwrap();
-    let incompatible = MultimapTableDefinition::<&str, &str>::new("items");
+    transaction
+        .delete_table(super::items_table("items:dynamite"))
+        .unwrap();
+    let incompatible = MultimapTableDefinition::<&str, &str>::new("items:dynamite");
     transaction.open_multimap_table(incompatible).unwrap();
     transaction.commit().unwrap();
 
@@ -157,9 +142,17 @@ async fn reports_storage_failures_for_all_dynamodb_item_operations() {
             ("GetItem", "Key"),
             ("PutItem", "Item"),
             ("DeleteItem", "Key"),
+            ("ListTables", ""),
         ] {
-            let body =
-                json!({"TableName": "dynamite", field: {"key": {"S": "example"}}}).to_string();
+            let body = if operation == "ListTables" {
+                let transaction = shard.database.begin_write().unwrap();
+                transaction.delete_table(super::CATALOG).unwrap();
+                transaction.commit().unwrap();
+                json!({})
+            } else {
+                json!({"TableName": "dynamite", field: {"key": {"S": "example"}}})
+            }
+            .to_string();
             let request = format!(
                 "POST / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nX-Amz-Target: DynamoDB_20120810.{operation}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -194,18 +187,6 @@ async fn reports_storage_failures_for_all_dynamodb_item_operations() {
             .open_multimap_table(incompatible)
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn handles_missing_and_binary_keys() {
-    let dir = tempdir().unwrap();
-    let shard = Shard::open(dir.path().join("shard.db")).await.unwrap();
-    assert_eq!(shard.get(b"missing").await.unwrap(), None);
-    shard.delete(b"missing").await.unwrap();
-    assert_eq!(shard.get(b"missing").await.unwrap(), None);
-
-    shard.put(b"\x00\xff", "").await.unwrap();
-    assert_eq!(shard.get(b"\x00\xff").await.unwrap(), Some(String::new()));
 }
 
 #[tokio::test]
@@ -246,9 +227,18 @@ async fn acknowledged_mutations_survive_writer_process_kill() {
     writer.kill().await.unwrap();
 
     let shard = Shard::open(&path).await.unwrap();
-    assert_eq!(shard.get(b"inserted").await.unwrap(), Some("value".into()));
-    assert_eq!(shard.get(b"overwritten").await.unwrap(), Some("new".into()));
-    assert_eq!(shard.get(b"deleted").await.unwrap(), None);
+    assert_eq!(shard.list(None, 100).await.unwrap(), [TABLE]);
+    for (name, value) in [("inserted", "value"), ("overwritten", "new")] {
+        assert_eq!(
+            shard.get(TABLE.into(), key(name)).await.unwrap(),
+            Some(json!({"key": {"S": name}, "value": {"S": value}}))
+        );
+    }
+    assert_eq!(shard.get(TABLE.into(), key("deleted")).await.unwrap(), None);
+    assert!(matches!(
+        shard.describe("removed".into()).await,
+        Err(super::Error::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -258,11 +248,22 @@ async fn writer_process() {
         return;
     };
     let shard = Shard::open(path).await.unwrap();
-    shard.put(b"inserted", "value").await.unwrap();
-    shard.put(b"overwritten", "old").await.unwrap();
-    shard.put(b"overwritten", "new").await.unwrap();
-    shard.put(b"deleted", "value").await.unwrap();
-    shard.delete(b"deleted").await.unwrap();
+    shard.create(TABLE.into(), text_table()).await.unwrap();
+    shard.create("removed".into(), text_table()).await.unwrap();
+    shard
+        .put("removed".into(), item("stale", "value"))
+        .await
+        .unwrap();
+    shard.delete_table("removed".into()).await.unwrap();
+    for (name, value) in [
+        ("inserted", "value"),
+        ("overwritten", "old"),
+        ("overwritten", "new"),
+        ("deleted", "value"),
+    ] {
+        shard.put(TABLE.into(), item(name, value)).await.unwrap();
+    }
+    shard.delete(TABLE.into(), key("deleted")).await.unwrap();
 
     println!("DYNAMITE_WRITES_ACKNOWLEDGED");
     std::io::stdout().flush().unwrap();

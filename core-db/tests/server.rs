@@ -91,6 +91,7 @@ async fn http_call(addr: SocketAddr, route: &str, operation: &str, body: &str) -
 async fn serves_dynamodb_item_requests() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(addr, "dynamite").await;
     let item = json!({"key": {"S": "name"}, "value": {"S": "Ada"}});
     let key = json!({"TableName": "dynamite", "Key": {"key": {"S": "name"}}});
     assert_eq!(
@@ -164,6 +165,7 @@ async fn serves_dynamodb_item_requests() {
 async fn rejects_malformed_json_shapes_without_writing_items() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(addr, "dynamite").await;
     for (key, body) in [
         (
             "inner",
@@ -195,6 +197,7 @@ async fn rejects_malformed_json_shapes_without_writing_items() {
 async fn validates_requests_before_accessing_storage() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(addr, "dynamite").await;
     let key = json!({"key": {"S": "safe"}});
     assert_eq!(
         call(
@@ -270,12 +273,15 @@ async fn validates_requests_before_accessing_storage() {
 async fn reports_corrupt_item_and_recovers_after_a_connection_error() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("shard.db");
-    let database = Database::create(&path).unwrap();
+    let (mut server, addr) = start_shard(&path).await;
+    create_text_table(addr, "dynamite").await;
+    stop_shard(&mut server).await;
+    let database = Database::open(&path).unwrap();
     let transaction = database.begin_write().unwrap();
     transaction
-        .open_table(TableDefinition::<&[u8], &str>::new("items"))
+        .open_table(TableDefinition::<&[u8], &str>::new("items:dynamite"))
         .unwrap()
-        .insert(b"broken".as_slice(), "{")
+        .insert(b"\x00\x06broken".as_slice(), "{")
         .unwrap();
     transaction.commit().unwrap();
     drop(database);
@@ -347,6 +353,7 @@ async fn startup_reports_a_storage_open_error() {
 async fn rejects_unbounded_or_incomplete_http_requests() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(addr, "dynamite").await;
     let mut request = format!("POST / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nX-Amz-Target: DynamoDB_20120810.PutItem\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
     let body = br#"{"TableName":"dynamite","Item":{"key":{"S":"oversized"}}}"#;
     let length = 3 * 1024 * 1024 + 1;
@@ -413,4 +420,400 @@ async fn startup_help_does_not_open_a_shard() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("<DB_PATH>"));
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+async fn create_text_table(addr: SocketAddr, name: &str) {
+    let (status, response) = call(
+        addr,
+        "CreateTable",
+        json!({
+            "TableName": name,
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [{"AttributeName": "key", "KeyType": "HASH"}],
+            "AttributeDefinitions": [{"AttributeName": "key", "AttributeType": "S"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+}
+
+#[tokio::test]
+async fn manages_named_tables_and_pages_from_a_deleted_cursor() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    assert_eq!(
+        call(addr, "ListTables", json!({})).await,
+        (200, json!({"TableNames": []}))
+    );
+    create_text_table(addr, "bravo").await;
+    create_text_table(addr, "alpha").await;
+    assert_eq!(
+        call(addr, "ListTables", json!({"Limit": 1})).await,
+        (
+            200,
+            json!({"TableNames": ["alpha"], "LastEvaluatedTableName": "alpha"})
+        )
+    );
+    let (status, output) = call(addr, "DeleteTable", json!({"TableName": "alpha"})).await;
+    assert_eq!(status, 200, "{output}");
+    assert_eq!(output["TableDescription"]["TableStatus"], "DELETING");
+    assert_eq!(
+        call(
+            addr,
+            "ListTables",
+            json!({"ExclusiveStartTableName": "alpha"})
+        )
+        .await,
+        (200, json!({"TableNames": ["bravo"]}))
+    );
+    assert_eq!(
+        call(addr, "DescribeTable", json!({"TableName": "alpha"}))
+            .await
+            .1["__type"],
+        "ResourceNotFoundException"
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn addresses_composite_binary_and_decimal_keys_without_collisions() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let schema = json!({
+        "TableName": "records", "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "bucket", "KeyType": "HASH"}, {"AttributeName": "id", "KeyType": "RANGE"}],
+        "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "N"}, {"AttributeName": "bucket", "AttributeType": "B"}]
+    });
+    assert_eq!(call(addr, "CreateTable", schema.clone()).await.0, 200);
+    assert_eq!(
+        call(addr, "CreateTable", schema).await.1["__type"],
+        "ResourceInUseException"
+    );
+    for id in [
+        "1.0",
+        "2",
+        "99999999999999999999999999999999999999",
+        "99999999999999999999999999999999999998",
+    ] {
+        assert_eq!(
+            call(
+                addr,
+                "PutItem",
+                json!({"TableName": "records", "Item": {
+                    "bucket": {"B": "AP8="}, "id": {"N": id}, "data": {"S": id}
+                }})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    for (lookup, value) in [
+        ("1e0", "1.0"),
+        ("2", "2"),
+        (
+            "99999999999999999999999999999999999999",
+            "99999999999999999999999999999999999999",
+        ),
+        (
+            "99999999999999999999999999999999999998",
+            "99999999999999999999999999999999999998",
+        ),
+    ] {
+        let (status, response) = call(
+            addr,
+            "GetItem",
+            json!({"TableName": "records", "Key": {
+                "bucket": {"B": "AP8="}, "id": {"N": lookup}
+            }}),
+        )
+        .await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["Item"]["data"]["S"], value);
+    }
+    for key in [
+        json!({"bucket": {"B": "AP8="}}),
+        json!({"bucket": {"B": "AP8="}, "id": {"S": "1"}}),
+        json!({"bucket": {"B": "?"}, "id": {"N": "1"}}),
+        json!({"bucket": {"B": "AP8="}, "id": {"N": "1e400"}}),
+    ] {
+        assert_eq!(
+            call(addr, "GetItem", json!({"TableName": "records", "Key": key}))
+                .await
+                .1["__type"],
+            "ValidationException"
+        );
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn validates_table_options_before_creating_any_tables() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let base = json!({
+        "TableName": "records", "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "key", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "key", "AttributeType": "S"}]
+    });
+    for (field, value) in [
+        ("KeySchema", json!([["key", "HASH"]])),
+        ("AttributeDefinitions", json!([["key", "S"]])),
+        (
+            "KeySchema",
+            json!([{"AttributeName": "key", "KeyType": "RANGE"}]),
+        ),
+        (
+            "KeySchema",
+            json!([{"AttributeName": "", "KeyType": "HASH"}]),
+        ),
+        (
+            "KeySchema",
+            json!([{"AttributeName": "key", "KeyType": "HASH"}, {"AttributeName": "key", "KeyType": "RANGE"}]),
+        ),
+        ("AttributeDefinitions", json!([])),
+        (
+            "AttributeDefinitions",
+            json!([{"AttributeName": "key", "AttributeType": "S"}, {"AttributeName": "key", "AttributeType": "S"}]),
+        ),
+        (
+            "AttributeDefinitions",
+            json!([{"AttributeName": "key", "AttributeType": "S"}, {"AttributeName": "extra", "AttributeType": "N"}]),
+        ),
+        ("BillingMode", json!("PROVISIONED")),
+        (
+            "ProvisionedThroughput",
+            json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}),
+        ),
+        ("TableName", json!("ab")),
+        ("TableName", json!("invalid/name")),
+        ("GlobalSecondaryIndexes", json!([])),
+    ] {
+        let mut request = base.clone();
+        request[field] = value;
+        assert_eq!(
+            call(addr, "CreateTable", request.clone()).await.1["__type"],
+            "ValidationException",
+            "{request}"
+        );
+    }
+    let mut provisioned = base;
+    provisioned.as_object_mut().unwrap().remove("BillingMode");
+    for invalid in [
+        json!([1, 2]),
+        json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 2}),
+        json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 0}),
+    ] {
+        provisioned["ProvisionedThroughput"] = invalid;
+        assert_eq!(
+            call(addr, "CreateTable", provisioned.clone()).await.1["__type"],
+            "ValidationException"
+        );
+    }
+
+    for (operation, request) in [
+        ("ListTables", json!({"Limit": 0})),
+        ("ListTables", json!({"Limit": 101})),
+        ("ListTables", json!({"ExclusiveStartTableName": "/bad"})),
+        ("ListTables", json!({"Other": 1})),
+        ("DescribeTable", json!({"TableName": "*bad"})),
+        ("DescribeTable", json!({})),
+        ("DeleteTable", json!({"TableName": "#bad"})),
+        ("DeleteTable", json!({})),
+        ("PutItem", json!({"TableName": "!", "Item": {}})),
+        ("GetItem", json!({"TableName": "ab", "Key": {}})),
+        ("DeleteItem", json!({"TableName": "", "Key": {}})),
+    ] {
+        assert_eq!(
+            call(addr, operation, request).await.1["__type"],
+            "ValidationException",
+            "{operation}"
+        );
+    }
+    assert_eq!(
+        call(addr, "DeleteTable", json!({"TableName": "records"}))
+            .await
+            .1["__type"],
+        "ResourceNotFoundException"
+    );
+    assert_eq!(
+        call(addr, "ListTables", json!({})).await,
+        (200, json!({"TableNames": []}))
+    );
+
+    provisioned["ProvisionedThroughput"] = json!({"ReadCapacityUnits": 1, "WriteCapacityUnits": 2});
+    let (status, output) = call(addr, "CreateTable", provisioned).await;
+    assert_eq!(status, 200, "{output}");
+    assert_eq!(
+        output["TableDescription"]["ProvisionedThroughput"]["WriteCapacityUnits"],
+        2
+    );
+    assert_eq!(
+        output["TableDescription"]["BillingModeSummary"]["BillingMode"],
+        "PROVISIONED"
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn deleted_tables_lose_their_items_and_leave_other_tables_intact() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    for name in ["first", "second"] {
+        create_text_table(addr, name).await;
+        assert_eq!(
+            call(
+                addr,
+                "PutItem",
+                json!({
+                    "TableName": name, "Item": {"key": {"S": "same"}, "value": {"S": name}}
+                })
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    assert_eq!(
+        call(addr, "DeleteTable", json!({"TableName": "first"}))
+            .await
+            .0,
+        200
+    );
+    let first = json!({"TableName": "first", "Key": {"key": {"S": "same"}}});
+    assert_eq!(
+        call(addr, "GetItem", first.clone()).await.1["__type"],
+        "ResourceNotFoundException"
+    );
+    create_text_table(addr, "first").await;
+    assert_eq!(call(addr, "GetItem", first).await, (200, json!({})));
+    assert_eq!(
+        call(
+            addr,
+            "GetItem",
+            json!({"TableName": "second", "Key": {"key": {"S": "same"}}})
+        )
+        .await
+        .1["Item"]["value"]["S"],
+        "second"
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn validates_all_scalar_values_and_enforces_exact_decimal_identity() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(addr, "records").await;
+    for invalid in [
+        json!({"B": "%"}),
+        json!({"N": "1e"}),
+        json!({"N": "1.2.3"}),
+        json!({"N": ""}),
+        json!({"N": "1234567891123456789212345678931234567894"}),
+        json!({"N": "1e-131"}),
+    ] {
+        let put = json!({"TableName": "records", "Item": {"key": {"S": "key"}, "extra": invalid}});
+        assert_eq!(
+            call(addr, "PutItem", put).await.1["__type"],
+            "ValidationException",
+            "{invalid}"
+        );
+    }
+    let mut item = json!({
+        "key": {"S": "key"}, "number": {"N": "-0"},
+        "decimal": {"N": format!("+00123.45{}", "0".repeat(1000))},
+        "binary": {"B": "AP8="}
+    });
+    assert_eq!(
+        call(
+            addr,
+            "PutItem",
+            json!({"TableName": "records", "Item": item})
+        )
+        .await
+        .0,
+        200
+    );
+    item["number"]["N"] = json!("0");
+    item["decimal"]["N"] = json!("12345e-2");
+    assert_eq!(
+        call(
+            addr,
+            "GetItem",
+            json!({"TableName": "records", "Key": {"key": {"S": "key"}}})
+        )
+        .await,
+        (200, json!({"Item": item}))
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn separates_binary_key_components_with_embedded_zero_bytes() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let schema = json!({
+        "TableName": "records", "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [
+            {"AttributeName": "partition", "KeyType": "HASH"},
+            {"AttributeName": "sort", "KeyType": "RANGE"}
+        ],
+        "AttributeDefinitions": [
+            {"AttributeName": "partition", "AttributeType": "B"},
+            {"AttributeName": "sort", "AttributeType": "B"}
+        ]
+    });
+    assert_eq!(call(addr, "CreateTable", schema).await.0, 200);
+    // A zero-byte delimiter alone would conflate these two keys.
+    let pairs = [("QQ==", "AEI="), ("QQA=", "Qg==")];
+    for (index, (partition, sort)) in pairs.into_iter().enumerate() {
+        let item = json!({
+            "partition": {"B": partition}, "sort": {"B": sort}, "value": {"S": index.to_string()}
+        });
+        assert_eq!(
+            call(
+                addr,
+                "PutItem",
+                json!({"TableName": "records", "Item": item})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    for (index, (partition, sort)) in pairs.into_iter().enumerate() {
+        let key = json!({"partition": {"B": partition}, "sort": {"B": sort}});
+        let (status, response) =
+            call(addr, "GetItem", json!({"TableName": "records", "Key": key})).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["Item"]["value"]["S"], index.to_string());
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn reports_missing_item_table_without_losing_its_catalog_entry() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    let (mut server, addr) = start_shard(&path).await;
+    create_text_table(addr, "records").await;
+    stop_shard(&mut server).await;
+
+    let database = Database::open(&path).unwrap();
+    let transaction = database.begin_write().unwrap();
+    let items = TableDefinition::<&[u8], &str>::new("items:records");
+    assert!(transaction.delete_table(items).unwrap());
+    transaction.commit().unwrap();
+    drop(database);
+
+    let (mut server, addr) = start_shard(&path).await;
+    let (status, output) = call(addr, "DeleteTable", json!({"TableName": "records"})).await;
+    assert_eq!(status, 500);
+    assert_eq!(output["__type"], "InternalServerError");
+    assert_eq!(
+        call(addr, "ListTables", json!({})).await,
+        (200, json!({"TableNames": ["records"]}))
+    );
+    stop_shard(&mut server).await;
 }

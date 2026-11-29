@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use protocol::DEFAULT_ADDR;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -34,7 +33,7 @@ type Accept = dyn FnMut(&mut TaskContext<'_>) -> Poll<io::Result<(TcpStream, Soc
 #[command(about = "Serve a DynamoDB-compatible endpoint over loopback HTTP")]
 struct ShardStartupArgs {
     db_path: PathBuf,
-    #[arg(long, default_value_t = DEFAULT_ADDR)]
+    #[arg(long, default_value = "127.0.0.1:7345")]
     listen: SocketAddr,
 }
 

@@ -9,7 +9,11 @@ use std::{
 use aws_sdk_dynamodb::{
     Client,
     config::{BehaviorVersion, Credentials, Region},
-    types::AttributeValue,
+    primitives::Blob,
+    types::{
+        AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+        ScalarAttributeType, TableStatus,
+    },
 };
 use serde_json::Value;
 use tempfile::tempdir;
@@ -20,6 +24,7 @@ use tokio::{
     time::timeout,
 };
 
+const TEXT_TABLE: &str = "text-records";
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn sdk(addr: SocketAddr) -> Client {
@@ -31,6 +36,34 @@ fn sdk(addr: SocketAddr) -> Client {
             .endpoint_url(format!("http://{addr}"))
             .build(),
     )
+}
+
+fn attribute(name: &str, kind: ScalarAttributeType) -> AttributeDefinition {
+    AttributeDefinition::builder()
+        .attribute_name(name)
+        .attribute_type(kind)
+        .build()
+        .unwrap()
+}
+
+fn key_element(name: &str, role: KeyType) -> KeySchemaElement {
+    KeySchemaElement::builder()
+        .attribute_name(name)
+        .key_type(role)
+        .build()
+        .unwrap()
+}
+
+async fn create_text_table(client: &Client) {
+    client
+        .create_table()
+        .table_name(TEXT_TABLE)
+        .attribute_definitions(attribute("key", ScalarAttributeType::S))
+        .key_schema(key_element("key", KeyType::Hash))
+        .billing_mode(BillingMode::PayPerRequest)
+        .send()
+        .await
+        .unwrap();
 }
 
 fn shard() -> Command {
@@ -69,7 +102,7 @@ async fn start_shard(path: &Path) -> (Child, SocketAddr) {
 fn cli(addr: SocketAddr) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynamite-cli"));
     command
-        .args(["--addr", &addr.to_string()])
+        .args(["--addr", &addr.to_string(), "--table", TEXT_TABLE])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -118,6 +151,7 @@ async fn cli_commands_survive_a_server_restart() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("shard.db");
     let (mut server, addr) = start_shard(&path).await;
+    create_text_table(&sdk(addr)).await;
     let output = run_cli(addr, b"help put\nput name Ada  Lovelace\nget name\ninvalid\nput remove me\ndelete remove\nget remove\nexit\n").await;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -134,7 +168,7 @@ async fn cli_commands_survive_a_server_restart() {
     for (key, expected) in [("name", Some("Ada  Lovelace")), ("remove", None)] {
         let output = client
             .get_item()
-            .table_name("dynamite")
+            .table_name(TEXT_TABLE)
             .key("key", AttributeValue::S(key.into()))
             .send()
             .await
@@ -153,10 +187,11 @@ async fn cli_commands_survive_a_server_restart() {
 async fn cli_and_sdk_share_the_table() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(&sdk(addr)).await;
     let client = sdk(addr);
     client
         .put_item()
-        .table_name("dynamite")
+        .table_name(TEXT_TABLE)
         .item("key", AttributeValue::S("from-sdk".into()))
         .item("value", AttributeValue::S("SDK value".into()))
         .item("extra", AttributeValue::S("extra attribute".into()))
@@ -165,7 +200,7 @@ async fn cli_and_sdk_share_the_table() {
         .unwrap();
     client
         .put_item()
-        .table_name("dynamite")
+        .table_name(TEXT_TABLE)
         .item("key", AttributeValue::S("no-value".into()))
         .send()
         .await
@@ -190,7 +225,7 @@ async fn cli_and_sdk_share_the_table() {
 
     let item = client
         .get_item()
-        .table_name("dynamite")
+        .table_name(TEXT_TABLE)
         .key("key", AttributeValue::S("from-sdk".into()))
         .consistent_read(true)
         .send()
@@ -243,6 +278,7 @@ async fn cli_reports_a_broken_help_output_pipe() {
 async fn client_exit_keeps_shard_available() {
     let dir = tempdir().unwrap();
     let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(&sdk(addr)).await;
     let mut client = cli(addr).spawn().unwrap();
     let mut stdin = client.stdin.take().unwrap();
     stdin.write_all(b"exit\n").await.unwrap();
@@ -285,20 +321,20 @@ async fn aws_configuration_requires_explicit_mode() {
     let endpoint = format!("http://{}", aws.local_addr().unwrap());
     for (args, listener, identity, table) in [
         (
-            ["--addr", addr.as_str(), ""],
+            vec!["--addr", addr.as_str(), "--table", TEXT_TABLE],
             &local,
             "dynamite-local",
-            "dynamite",
+            TEXT_TABLE,
         ),
         (
-            ["--aws", "--table", "existing-table"],
+            vec!["--aws", "--table", "existing-table"],
             &aws,
             "fake-access-key",
             "existing-table",
         ),
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dynamite-cli"))
-            .args(args.into_iter().filter(|arg| !arg.is_empty()))
+            .args(args)
             .env("AWS_ACCESS_KEY_ID", "fake-access-key")
             .env("AWS_SECRET_ACCESS_KEY", "fake-secret-key")
             .env_remove("AWS_SESSION_TOKEN")
@@ -336,8 +372,8 @@ async fn aws_configuration_requires_explicit_mode() {
 
     for args in [
         vec!["--aws", "--addr", &addr],
-        vec!["--table", "dynamite"],
-        vec!["--addr", "0.0.0.0:7345"],
+        vec!["--addr", &addr],
+        vec!["--addr", "0.0.0.0:7345", "--table", TEXT_TABLE],
     ] {
         let output = timeout(
             DEADLINE,
@@ -377,4 +413,83 @@ async fn capture_put(listener: &TcpListener) -> (String, Value) {
     stream.read_exact(&mut body).await.unwrap();
     stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
     (authorization, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn sdk_manages_tables_and_composite_items() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    let (mut server, addr) = start_shard(&path).await;
+    let client = sdk(addr);
+    let name = "typed-records";
+    let created = client
+        .create_table()
+        .table_name(name)
+        .attribute_definitions(attribute("account", ScalarAttributeType::N))
+        .attribute_definitions(attribute("record", ScalarAttributeType::B))
+        .key_schema(key_element("account", KeyType::Hash))
+        .key_schema(key_element("record", KeyType::Range))
+        .billing_mode(BillingMode::PayPerRequest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        created.table_description().unwrap().table_status(),
+        Some(&TableStatus::Active)
+    );
+    let table = client
+        .describe_table()
+        .table_name(name)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(table.table().unwrap().key_schema().len(), 2);
+    assert_eq!(
+        client.list_tables().send().await.unwrap().table_names(),
+        [name]
+    );
+
+    let account = AttributeValue::N("-123.4500".into());
+    let record = AttributeValue::B(Blob::new([0, 255]));
+    client
+        .put_item()
+        .table_name(name)
+        .item("account", account)
+        .item("record", record.clone())
+        .item("data", AttributeValue::S("persisted".into()))
+        .send()
+        .await
+        .unwrap();
+    stop_shard(&mut server).await;
+
+    let (mut server, addr) = start_shard(&path).await;
+    let client = sdk(addr);
+    let item = client
+        .get_item()
+        .table_name(name)
+        .key("account", AttributeValue::N("-1.2345e2".into()))
+        .key("record", record)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        item.item().unwrap()["data"],
+        AttributeValue::S("persisted".into())
+    );
+
+    let deleted = client.delete_table().table_name(name).send().await.unwrap();
+    assert_eq!(
+        deleted.table_description().unwrap().table_status(),
+        Some(&TableStatus::Deleting)
+    );
+    assert!(
+        client
+            .list_tables()
+            .send()
+            .await
+            .unwrap()
+            .table_names()
+            .is_empty()
+    );
+    stop_shard(&mut server).await;
 }

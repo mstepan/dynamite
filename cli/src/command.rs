@@ -3,7 +3,9 @@ use std::{net::SocketAddr, ops::ControlFlow};
 use anyhow::{Context, Result};
 use aws_sdk_dynamodb::{Client, types::AttributeValue};
 use clap::{Parser, Subcommand};
-use protocol::{KEY_ATTRIBUTE, VALUE_ATTRIBUTE};
+
+const KEY_ATTRIBUTE: &str = "key";
+const VALUE_ATTRIBUTE: &str = "value";
 
 #[derive(Parser)]
 #[command(about = "Read item commands from stdin and send them to Dynamite or AWS DynamoDB")]
@@ -14,8 +16,8 @@ pub(super) struct CliStartupArgs {
     /// Use AWS DynamoDB with the standard AWS configuration and credentials.
     #[arg(long)]
     pub(super) aws: bool,
-    /// Use an existing AWS table (default: dynamite).
-    #[arg(long, requires = "aws")]
+    /// Use the named table. In AWS mode, defaults to dynamite.
+    #[arg(long, required_unless_present = "aws")]
     pub(super) table: Option<String>,
 }
 

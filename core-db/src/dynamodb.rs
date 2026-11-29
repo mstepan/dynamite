@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+mod keys;
+mod tables;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -6,37 +7,29 @@ use hyper::{
     body::{Bytes, Incoming},
     header::CONTENT_TYPE,
 };
-use protocol::{KEY_ATTRIBUTE, TABLE_NAME};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::shard::Shard;
+use crate::shard::{Error, Shard};
+
+pub(crate) use keys::{Invalid, Item, normalize_item};
+pub(crate) use tables::Table;
+use tables::{CreateTable, ListTables, TableName};
 
 const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-
-pub(super) type Item = BTreeMap<String, StringAttribute>;
-
-#[derive(Deserialize, Serialize)]
-pub(super) enum StringAttribute {
-    S(String),
-}
-
-pub(super) fn encode_item(item: &Item) -> String {
-    serde_json::to_string(item).expect("string attributes serialize to JSON")
-}
 
 #[derive(Default, Deserialize)]
 #[serde(try_from = "String")]
 struct NoReturn;
 
 impl TryFrom<String> for NoReturn {
-    type Error = InvalidItem;
+    type Error = Invalid;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value == "NONE" {
             Ok(Self)
         } else {
-            Err(InvalidItem("Only the NONE return option is supported"))
+            Err(Invalid("Only the NONE return option is supported"))
         }
     }
 }
@@ -82,70 +75,22 @@ struct DeleteItem {
     _return_values_on_condition_check_failure: NoReturn,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(super) struct InvalidItem(&'static str);
-
-fn partition_key(item: &Item) -> Result<&str, InvalidItem> {
-    let StringAttribute::S(key) = item
-        .get(KEY_ATTRIBUTE)
-        .ok_or(InvalidItem("Missing partition key `key`"))?;
-    if !(1..=2048).contains(&key.len()) {
-        return Err(InvalidItem(
-            "Partition key must contain 1 to 2,048 UTF-8 bytes",
-        ));
-    }
-    Ok(key)
-}
-
-pub(super) fn validate_item(item: &Item) -> Result<&str, InvalidItem> {
-    let key = partition_key(item)?;
-    if item.keys().any(|name| !(1..65536).contains(&name.len())) {
-        return Err(InvalidItem(
-            "Attribute names must contain 1 to 65,535 UTF-8 bytes",
-        ));
-    }
-    if item
-        .iter()
-        .map(|(name, StringAttribute::S(value))| name.len() + value.len())
-        .sum::<usize>()
-        > 400 * 1024
-    {
-        return Err(InvalidItem("Item exceeds 400 KiB"));
-    }
-    Ok(key)
-}
-
-fn validate_key(key: &Item) -> Result<&str, InvalidItem> {
-    if key.len() != 1 {
-        return Err(InvalidItem("Key must contain only the partition key `key`"));
-    }
-    partition_key(key)
-}
-
 enum ApiError {
     Validation(String),
-    TableNotFound,
     UnknownOperation,
-    Internal,
+    Shard(Error),
 }
 
-impl From<InvalidItem> for ApiError {
-    fn from(error: InvalidItem) -> Self {
+impl From<Invalid> for ApiError {
+    fn from(error: Invalid) -> Self {
         Self::Validation(error.to_string())
     }
 }
 
-fn internal(error: impl std::fmt::Display) -> ApiError {
-    eprintln!("DynamoDB request failed: {error}");
-    ApiError::Internal
-}
-
-fn check_table(name: &str) -> Result<(), ApiError> {
-    if name != TABLE_NAME {
-        return Err(ApiError::TableNotFound);
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        Self::Shard(error)
     }
-    Ok(())
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
@@ -166,21 +111,34 @@ pub(super) async fn handle(shard: &Shard, request: Request<Incoming>) -> Respons
                 ApiError::Validation(message) => {
                     (StatusCode::BAD_REQUEST, "ValidationException", message)
                 }
-                ApiError::TableNotFound => (
+                ApiError::Shard(error @ Error::NotFound) => (
                     StatusCode::BAD_REQUEST,
                     "ResourceNotFoundException",
-                    "Requested table was not found".into(),
+                    error.to_string(),
+                ),
+                ApiError::Shard(error @ Error::AlreadyExists) => (
+                    StatusCode::BAD_REQUEST,
+                    "ResourceInUseException",
+                    error.to_string(),
+                ),
+                ApiError::Shard(Error::Invalid(error)) => (
+                    StatusCode::BAD_REQUEST,
+                    "ValidationException",
+                    error.to_string(),
                 ),
                 ApiError::UnknownOperation => (
                     StatusCode::BAD_REQUEST,
                     "UnknownOperationException",
                     "Unsupported DynamoDB operation".into(),
                 ),
-                ApiError::Internal => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    "Could not complete the storage operation".into(),
-                ),
+                ApiError::Shard(error) => {
+                    eprintln!("DynamoDB request failed: {error}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        "Could not complete the storage operation".into(),
+                    )
+                }
             };
             (status, json!({"__type": kind, "message": message}))
         }
@@ -207,43 +165,57 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
         .map_err(|_| ApiError::Validation("Request body is unreadable or exceeds 3 MiB".into()))?
         .to_bytes();
     match target {
-        Some("DynamoDB_20120810.PutItem") => {
-            let request: PutItem = decode(&body)?;
-            check_table(&request.table_name)?;
-            let key = validate_item(&request.item)?;
-            let item = encode_item(&request.item);
-            shard
-                .put(key.as_bytes(), &item)
-                .await
-                .map_err(internal)
-                .map(|()| json!({}))
+        Some("DynamoDB_20120810.CreateTable") => {
+            let (name, table) = decode::<CreateTable>(&body)?.validate()?;
+            let table = shard.create(name.clone(), table).await?;
+            Ok(json!({"TableDescription": table.description(name, "ACTIVE")}))
         }
-        Some("DynamoDB_20120810.GetItem") => {
-            let request: GetItem = decode(&body)?;
-            check_table(&request.table_name)?;
-            let key = validate_key(&request.key)?;
+        Some("DynamoDB_20120810.DescribeTable") => {
+            let TableName { table_name } = decode(&body)?;
+            tables::validate_name(&table_name)?;
+            let table = shard.describe(table_name.clone()).await?;
+            Ok(json!({"Table": table.description(table_name, "ACTIVE")}))
+        }
+        Some("DynamoDB_20120810.ListTables") => {
+            let (start, limit) = decode::<ListTables>(&body)?.validate()?;
             shard
-                .get(key.as_bytes())
+                .list(start, limit)
                 .await
-                .map_err(internal)
-                .and_then(|item| {
-                    if let Some(item) = item {
-                        let item: Value = serde_json::from_str(&item).map_err(internal)?;
-                        Ok(json!({"Item": item}))
+                .map_err(ApiError::from)
+                .map(|mut names| {
+                    if names.len() > limit {
+                        names.pop();
+                        json!({"LastEvaluatedTableName": names.last(), "TableNames": names})
                     } else {
-                        Ok(json!({}))
+                        json!({"TableNames": names})
                     }
                 })
         }
+        Some("DynamoDB_20120810.DeleteTable") => {
+            let TableName { table_name } = decode(&body)?;
+            tables::validate_name(&table_name)?;
+            let table = shard.delete_table(table_name.clone()).await?;
+            Ok(json!({"TableDescription": table.description(table_name, "DELETING")}))
+        }
+        Some("DynamoDB_20120810.PutItem") => {
+            let request: PutItem = decode(&body)?;
+            tables::validate_name(&request.table_name)?;
+            shard.put(request.table_name, request.item).await?;
+            Ok(json!({}))
+        }
+        Some("DynamoDB_20120810.GetItem") => {
+            let request: GetItem = decode(&body)?;
+            tables::validate_name(&request.table_name)?;
+            match shard.get(request.table_name, request.key).await? {
+                Some(item) => Ok(json!({"Item": item})),
+                None => Ok(json!({})),
+            }
+        }
         Some("DynamoDB_20120810.DeleteItem") => {
             let request: DeleteItem = decode(&body)?;
-            check_table(&request.table_name)?;
-            let key = validate_key(&request.key)?;
-            shard
-                .delete(key.as_bytes())
-                .await
-                .map_err(internal)
-                .map(|()| json!({}))
+            tables::validate_name(&request.table_name)?;
+            shard.delete(request.table_name, request.key).await?;
+            Ok(json!({}))
         }
         _ => Err(ApiError::UnknownOperation),
     }

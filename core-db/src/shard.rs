@@ -1,185 +1,258 @@
-//! Dynamite single-node key-value storage.
+//! Durable catalog and item storage for one shard.
 
 #[cfg(test)]
 mod tests;
 
-use std::{path::Path, sync::Arc};
-
-use protocol::{KEY_ATTRIBUTE, VALUE_ATTRIBUTE};
-use redb::{
-    Database, ReadableDatabase, ReadableTable, TableDefinition, TableError, WriteTransaction,
+use std::{
+    ops::Bound::{Excluded, Unbounded},
+    path::Path,
+    sync::Arc,
 };
+
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableHandle,
+    WriteTransaction,
+};
+use serde_json::Value;
 use tokio::task::spawn_blocking;
 
-use crate::dynamodb::{InvalidItem, Item, StringAttribute, encode_item, validate_item};
+use crate::dynamodb::{Invalid, Item, Table, normalize_item};
 
-const ITEMS: TableDefinition<&[u8], &str> = TableDefinition::new("items");
-const LEGACY_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("items");
-const ARCHIVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("legacy_items");
+const CATALOG: TableDefinition<&str, &str> = TableDefinition::new("catalog_v1");
+// Both previous formats used this name with a different type.
+const FORMAT_MARKER: TableDefinition<&str, ()> = TableDefinition::new("items");
 
-type StorageError = Box<dyn std::error::Error + Send + Sync>;
-type StorageResult<T> = Result<T, StorageError>;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("Shard file has an unsupported format. Use a new shard file")]
+    UnsupportedFormat,
+    #[error("Requested table was not found")]
+    NotFound,
+    #[error("A table with that name already exists")]
+    AlreadyExists,
+    #[error("The item table is missing from storage")]
+    MissingItems,
+    #[error(transparent)]
+    Invalid(#[from] Invalid),
+    #[error(transparent)]
+    Storage(#[from] redb::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+}
 
-/// An open, durable key-value shard. Call its async methods from a Tokio runtime.
-///
-/// Dropping a shard may flush storage synchronously. A write can still commit
-/// if its future is dropped after the blocking task starts.
-pub(super) struct Shard {
+pub(crate) struct Shard {
     database: Arc<Database>,
 }
 
 impl Shard {
-    /// Opens or creates a shard at `path`.
-    pub(super) async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+    pub(crate) async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_owned();
         run_blocking(move || {
-            Database::create(path)
-                .map_err(StorageError::from)
-                .and_then(|database| {
-                    write_transaction(&database, initialize_items).map(|()| database)
+            storage(Database::create(path)).and_then(|database| {
+                write_transaction(&database, initialize).map(|()| Self {
+                    database: Arc::new(database),
                 })
-        })
-        .await
-        .map(|database| Self {
-            database: Arc::new(database),
-        })
-    }
-
-    /// Inserts or replaces a value and returns after the change is durable.
-    pub(super) async fn put(&self, key: &[u8], value: &str) -> Result<(), Error> {
-        let value = value.to_owned();
-        self.write(key, move |table, key| {
-            table.insert(key, value.as_str()).map(|_| ())
-        })
-        .await
-    }
-
-    /// Returns the committed value for `key`, if present.
-    pub(super) async fn get(&self, key: &[u8]) -> Result<Option<String>, Error> {
-        let database = Arc::clone(&self.database);
-        let key = key.to_vec();
-        run_blocking(move || {
-            database
-                .begin_read()
-                .map_err(StorageError::from)
-                .and_then(|transaction| transaction.open_table(ITEMS).map_err(StorageError::from))
-                .and_then(|table| {
-                    table
-                        .get(key.as_slice())
-                        .map(|result| result.map(|value| value.value().to_owned()))
-                        .map_err(StorageError::from)
-                })
-        })
-        .await
-    }
-
-    /// Durably removes `key`. An absent key also returns success.
-    pub(super) async fn delete(&self, key: &[u8]) -> Result<(), Error> {
-        self.write(key, |table, key| table.remove(key).map(|_| ()))
-            .await
-    }
-
-    async fn write(
-        &self,
-        key: &[u8],
-        mutate: impl FnOnce(&mut redb::Table<'_, &[u8], &str>, &[u8]) -> Result<(), redb::StorageError>
-        + Send
-        + 'static,
-    ) -> Result<(), Error> {
-        let database = Arc::clone(&self.database);
-        let key = key.to_vec();
-        run_blocking(move || {
-            write_transaction(&database, |transaction| {
-                transaction
-                    .open_table(ITEMS)
-                    .map_err(StorageError::from)
-                    .and_then(|mut table| mutate(&mut table, &key).map_err(StorageError::from))
             })
         })
         .await
     }
-}
 
-fn write_transaction(
-    database: &Database,
-    update: impl FnOnce(&WriteTransaction) -> StorageResult<()>,
-) -> StorageResult<()> {
-    // redb defaults to immediate durability for every write transaction.
-    database
-        .begin_write()
-        .map_err(StorageError::from)
-        .and_then(|transaction| {
-            update(&transaction).and_then(|()| transaction.commit().map_err(StorageError::from))
+    pub(crate) async fn create(&self, name: String, table: Table) -> Result<Table, Error> {
+        self.write(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|mut catalog| {
+                storage(catalog.get(name.as_str()))
+                    .and_then(|entry| {
+                        if entry.is_some() {
+                            Err(Error::AlreadyExists)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|()| {
+                        let items_name = items_name(&name);
+                        let entry = serde_json::to_string(&table)
+                            .expect("catalog metadata serializes to JSON");
+                        storage(transaction.open_table(items_table(&items_name))).and_then(|_| {
+                            storage(catalog.insert(name.as_str(), entry.as_str())).map(|_| table)
+                        })
+                    })
+            })
         })
-}
+        .await
+    }
 
-fn initialize_items(transaction: &WriteTransaction) -> StorageResult<()> {
-    match transaction.open_table(ITEMS) {
-        Ok(_) => Ok(()),
-        Err(TableError::TableTypeMismatch(_)) => migrate_items(transaction),
-        Err(error) => Err(error.into()),
+    pub(crate) async fn describe(&self, name: String) -> Result<Table, Error> {
+        self.read(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|catalog| find_table(&catalog, &name))
+        })
+        .await
+    }
+
+    pub(crate) async fn list(
+        &self,
+        start: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<String>, Error> {
+        self.read(move |transaction| {
+            let start = start.as_deref().map_or(Unbounded, Excluded);
+            storage(transaction.open_table(CATALOG)).and_then(|catalog| {
+                storage(catalog.range((start, Unbounded))).and_then(|entries| {
+                    entries
+                        .take(limit + 1)
+                        .map(|entry| storage(entry).map(|(name, _)| name.value().to_owned()))
+                        .collect()
+                })
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_table(&self, name: String) -> Result<Table, Error> {
+        self.write(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|mut catalog| {
+                let table = find_table(&catalog, &name)?;
+                storage(transaction.delete_table(items_table(&items_name(&name)))).and_then(
+                    |deleted| {
+                        if !deleted {
+                            return Err(Error::MissingItems);
+                        }
+                        storage(catalog.remove(name.as_str())).map(|_| table)
+                    },
+                )
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn get(&self, name: String, key: Item) -> Result<Option<Value>, Error> {
+        self.read(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|catalog| {
+                let key = find_table(&catalog, &name)?.key.encode(&key, true)?;
+                storage(transaction.open_table(items_table(&items_name(&name)))).and_then(|items| {
+                    storage(items.get(key.as_slice())).and_then(|item| {
+                        item.map(|item| serde_json::from_str(item.value()))
+                            .transpose()
+                            .map_err(Error::from)
+                    })
+                })
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn put(&self, name: String, item: Item) -> Result<(), Error> {
+        self.write_item(name, item, false).await
+    }
+
+    pub(crate) async fn delete(&self, name: String, key: Item) -> Result<(), Error> {
+        self.write_item(name, key, true).await
+    }
+
+    async fn write_item(&self, name: String, mut item: Item, delete: bool) -> Result<(), Error> {
+        self.write(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|catalog| {
+                let key = find_table(&catalog, &name)?.key.encode(&item, delete)?;
+                storage(transaction.open_table(items_table(&items_name(&name)))).and_then(
+                    |mut items| {
+                        if delete {
+                            storage(items.remove(key.as_slice())).map(|_| ())
+                        } else {
+                            normalize_item(&mut item)?;
+                            let item = serde_json::to_string(&item)
+                                .expect("item attributes serialize to JSON");
+                            storage(items.insert(key.as_slice(), item.as_str())).map(|_| ())
+                        }
+                    },
+                )
+            })
+        })
+        .await
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&ReadTransaction) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let database = Arc::clone(&self.database);
+        run_blocking(move || {
+            storage(database.begin_read()).and_then(|transaction| operation(&transaction))
+        })
+        .await
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&WriteTransaction) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let database = Arc::clone(&self.database);
+        run_blocking(move || write_transaction(&database, operation)).await
     }
 }
 
-fn migrate_items(transaction: &WriteTransaction) -> StorageResult<()> {
-    transaction
-        .open_table(LEGACY_ITEMS)
-        .and_then(|legacy| transaction.rename_table(legacy, ARCHIVE))
-        .and_then(|()| transaction.open_table(ARCHIVE))
-        .and_then(|archive| transaction.open_table(ITEMS).map(|items| (archive, items)))
-        .map_err(StorageError::from)
-        .and_then(|(archive, mut items)| {
-            archive
-                .iter()
-                .map_err(StorageError::from)
-                .and_then(|mut rows| {
-                    rows.try_for_each(|row| {
-                        row.map_err(StorageError::from).and_then(|(key, value)| {
-                            let item = legacy_item(key.value(), value.value())?;
-                            items
-                                .insert(key.value(), encode_item(&item).as_str())
-                                .map(|_| ())
-                                .map_err(StorageError::from)
-                        })
-                    })
-                })
+fn initialize(transaction: &WriteTransaction) -> Result<(), Error> {
+    storage(transaction.list_tables())
+        .and_then(|mut tables| {
+            if let Some(first) = tables.next() {
+                return if std::iter::once(first)
+                    .chain(tables)
+                    .any(|table| table.name() == CATALOG.name())
+                {
+                    Ok(())
+                } else {
+                    Err(Error::UnsupportedFormat)
+                };
+            }
+            storage(transaction.list_multimap_tables()).and_then(|mut tables| {
+                if tables.next().is_some() {
+                    return Err(Error::UnsupportedFormat);
+                }
+                Ok(())
+            })
+        })
+        .and_then(|()| {
+            storage(transaction.open_table(FORMAT_MARKER))
+                .and_then(|_| storage(transaction.open_table(CATALOG)).map(|_| ()))
         })
 }
 
-#[derive(Debug, thiserror::Error)]
-enum LegacyError {
-    #[error("Legacy item contains invalid UTF-8: {0}")]
-    Utf8(#[from] std::str::Utf8Error),
-    #[error("Legacy item is incompatible with the DynamoDB schema: {0}")]
-    InvalidItem(#[from] InvalidItem),
+fn find_table(
+    catalog: &impl ReadableTable<&'static str, &'static str>,
+    name: &str,
+) -> Result<Table, Error> {
+    storage(catalog.get(name))
+        .and_then(|entry| entry.ok_or(Error::NotFound))
+        .and_then(|entry| serde_json::from_str(entry.value()).map_err(Error::from))
 }
 
-fn legacy_item(key: &[u8], value: &[u8]) -> Result<Item, LegacyError> {
-    let item = [
-        (
-            KEY_ATTRIBUTE.to_owned(),
-            StringAttribute::S(std::str::from_utf8(key)?.to_owned()),
-        ),
-        (
-            VALUE_ATTRIBUTE.to_owned(),
-            StringAttribute::S(std::str::from_utf8(value)?.to_owned()),
-        ),
-    ]
-    .into();
-    validate_item(&item)?;
-    Ok(item)
+fn items_name(name: &str) -> String {
+    format!("items:{name}")
 }
 
-/// A failure in the shard's storage or blocking task.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(super) struct Error(#[source] StorageError);
+fn items_table(name: &str) -> TableDefinition<'_, &'static [u8], &'static str> {
+    TableDefinition::new(name)
+}
+
+fn storage<T>(result: Result<T, impl Into<redb::Error>>) -> Result<T, Error> {
+    result.map_err(|error| Error::Storage(error.into()))
+}
+
+fn write_transaction<T>(
+    database: &Database,
+    operation: impl FnOnce(&WriteTransaction) -> Result<T, Error>,
+) -> Result<T, Error> {
+    // redb defaults to immediate durability for every write transaction.
+    storage(database.begin_write()).and_then(|transaction| {
+        operation(&transaction).and_then(|result| storage(transaction.commit()).map(|()| result))
+    })
+}
 
 async fn run_blocking<T: Send + 'static>(
-    operation: impl FnOnce() -> StorageResult<T> + Send + 'static,
+    operation: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     spawn_blocking(operation)
         .await
-        .map_err(|error| Error(Box::new(error)))
-        .and_then(|result| result.map_err(Error))
+        .map_err(Error::from)
+        .and_then(std::convert::identity)
 }
