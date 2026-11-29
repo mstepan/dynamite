@@ -13,9 +13,13 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 
 async fn start_shard(path: &Path) -> (Child, SocketAddr) {
+    start_shard_with_args(path, &["--listen", "127.0.0.1:0"]).await
+}
+
+async fn start_shard_with_args(path: &Path, args: &[&str]) -> (Child, SocketAddr) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dynamite-shard"))
         .arg(path)
-        .args(["--listen", "127.0.0.1:0"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -35,6 +39,23 @@ async fn start_shard(path: &Path) -> (Child, SocketAddr) {
             .parse()
             .unwrap(),
     )
+}
+
+#[tokio::test]
+async fn serves_requests_with_an_explicit_non_loopback_listener() {
+    let dir = tempdir().unwrap();
+    let (mut server, listen) = start_shard_with_args(
+        &dir.path().join("shard.db"),
+        &["--listen", "0.0.0.0:0", "--allow-non-loopback"],
+    )
+    .await;
+    assert!(listen.ip().is_unspecified());
+    let addr = SocketAddr::from(([127, 0, 0, 1], listen.port()));
+    assert_eq!(
+        call(addr, "ListTables", json!({})).await,
+        (200, json!({"TableNames": []}))
+    );
+    stop_shard(&mut server).await;
 }
 
 async fn stop_shard(server: &mut Child) {

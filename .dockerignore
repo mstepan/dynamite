@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!core-db/
+core-db/*
+!core-db/Cargo.toml
+!core-db/src/
+!cli/
+cli/*
+!cli/Cargo.toml
+!cli/src/

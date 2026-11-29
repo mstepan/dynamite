@@ -102,7 +102,7 @@ async fn start_shard(path: &Path) -> (Child, SocketAddr) {
 fn cli(addr: SocketAddr) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynamite-cli"));
     command
-        .args(["--addr", &addr.to_string(), "--table", TEXT_TABLE])
+        .args(["--addr", &addr.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -151,19 +151,18 @@ async fn cli_commands_survive_a_server_restart() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("shard.db");
     let (mut server, addr) = start_shard(&path).await;
-    create_text_table(&sdk(addr)).await;
-    let output = run_cli(addr, b"help put\nput name Ada  Lovelace\nget name\ninvalid\nput remove me\ndelete remove\nget remove\nexit\n").await;
+    let output = run_cli(addr, b"help put\ncreate-table text-records\nuse text-records\nput name Ada  Lovelace\nget name\ninvalid\nput remove me\ndelete remove\nget remove\nexit\n").await;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("put <KEY> <VALUE>"));
-    assert!(stdout.ends_with("OK\nAda  Lovelace\nOK\nOK\n(missing)\n"));
+    assert!(stdout.ends_with("OK\nOK\nOK\nAda  Lovelace\nOK\nOK\n(missing)\n"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid"));
     stop_shard(&mut server).await;
 
     let (mut server, addr) = start_shard(&path).await;
-    let output = run_cli(addr, b"get name\nget remove\n").await;
+    let output = run_cli(addr, b"use text-records\nget name\nget remove\n").await;
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"Ada  Lovelace\n(missing)\n");
+    assert_eq!(output.stdout, b"OK\nAda  Lovelace\n(missing)\n");
     let client = sdk(addr);
     for (key, expected) in [("name", Some("Ada  Lovelace")), ("remove", None)] {
         let output = client
@@ -180,6 +179,61 @@ async fn cli_commands_survive_a_server_restart() {
             expected
         );
     }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn cli_manages_tables_in_a_session() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let output = run_cli(
+        addr,
+        b"list-tables\n\
+          put name Ada\nget name\ndelete name\n\
+          create-table text-records\ncreate-table text-records\nlist-tables\n\
+          use text-records\nput name Ada\ncreate-table -other-records\nget name\n\
+          use -other-records\nget name\nuse text-records\n\
+          delete-table -other-records\nget name\n\
+          delete-table missing-table\nget name\n\
+          delete-table text-records\nget name\nlist-tables\n",
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "OK\ntext-records\nOK\nOK\nOK\nAda\nOK\n(missing)\nOK\nOK\nAda\nAda\nOK\n"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("Select a table with `use <table>`").count(),
+        4
+    );
+    for (operation, exception) in [
+        ("CreateTable failed", "ResourceInUseException"),
+        ("DeleteTable failed", "ResourceNotFoundException"),
+    ] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(operation) && line.contains(exception))
+        );
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn cli_delete_table_help_preserves_a_table_named_help() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let output = run_cli(
+        addr,
+        b"create-table -- --help\ndelete-table --help\nlist-tables\n",
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("delete-table <TABLE>"), "{stdout}");
+    assert!(stdout.ends_with("--help\n"), "{stdout}");
     stop_shard(&mut server).await;
 }
 
@@ -208,11 +262,11 @@ async fn cli_and_sdk_share_the_table() {
 
     let key = "x".repeat(2049);
     let input = format!(
-        " \nget no-value\nput {key} invalid\nget {key}\ndelete {key}\nget from-sdk\nput from-sdk new value\nexit\n"
+        " \nuse text-records\nget no-value\nput {key} invalid\nget {key}\ndelete {key}\nget from-sdk\nput from-sdk new value\nexit\n"
     );
     let output = run_cli(addr, input.as_bytes()).await;
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"SDK value\nOK\n");
+    assert_eq!(output.stdout, b"OK\nSDK value\nOK\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("string `value`"));
     for operation in ["PutItem failed", "GetItem failed", "DeleteItem failed"] {
@@ -256,22 +310,31 @@ async fn cli_reports_invalid_utf8_on_stdin() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cli_reports_a_broken_help_output_pipe() {
-    let mut child = cli("127.0.0.1:1".parse().unwrap()).spawn().unwrap();
+async fn cli_reports_a_broken_output_pipe() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    create_text_table(&sdk(addr)).await;
+    let mut child = cli(addr).spawn().unwrap();
     drop(child.stdout.take());
     child
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"help\nexit\n")
+        .write_all(b"help\nuse text-records\nlist-tables\nexit\n")
         .await
         .unwrap();
     let output = timeout(DEADLINE, child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Broken pipe"));
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("Broken pipe")
+            .count(),
+        3
+    );
+    stop_shard(&mut server).await;
 }
 
 #[tokio::test]
@@ -289,9 +352,9 @@ async fn client_exit_keeps_shard_available() {
     assert!(output.status.success());
     drop(stdin);
 
-    let output = run_cli(addr, b"get missing\n").await;
+    let output = run_cli(addr, b"use text-records\nget missing\n").await;
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"(missing)\n");
+    assert_eq!(output.stdout, b"OK\n(missing)\n");
     stop_shard(&mut server).await;
 }
 
@@ -321,17 +384,12 @@ async fn aws_configuration_requires_explicit_mode() {
     let endpoint = format!("http://{}", aws.local_addr().unwrap());
     for (args, listener, identity, table) in [
         (
-            vec!["--addr", addr.as_str(), "--table", TEXT_TABLE],
+            vec!["--addr", addr.as_str()],
             &local,
             "dynamite-local",
             TEXT_TABLE,
         ),
-        (
-            vec!["--aws", "--table", "existing-table"],
-            &aws,
-            "fake-access-key",
-            "existing-table",
-        ),
+        (vec!["--aws"], &aws, "fake-access-key", "existing-table"),
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dynamite-cli"))
             .args(args)
@@ -356,10 +414,12 @@ async fn aws_configuration_requires_explicit_mode() {
             .stdin
             .as_mut()
             .unwrap()
-            .write_all(b"put name Ada\nexit\n")
+            .write_all(format!("use {table}\nput name Ada\nexit\n").as_bytes())
             .await
             .unwrap();
-        let (authorization, body) = timeout(DEADLINE, capture_put(listener)).await.unwrap();
+        let (authorization, body) = timeout(DEADLINE, capture_request(listener, "200 OK", "{}"))
+            .await
+            .unwrap();
         assert!(authorization.contains(&format!("Credential={identity}/")));
         assert_eq!(body["TableName"], table);
         let output = timeout(DEADLINE, child.wait_with_output())
@@ -367,13 +427,13 @@ async fn aws_configuration_requires_explicit_mode() {
             .unwrap()
             .unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, b"OK\n");
+        assert_eq!(output.stdout, b"OK\nOK\n");
     }
 
     for args in [
         vec!["--aws", "--addr", &addr],
-        vec!["--addr", &addr],
-        vec!["--addr", "0.0.0.0:7345", "--table", TEXT_TABLE],
+        vec!["--addr", &addr, "--table", TEXT_TABLE],
+        vec!["--addr", "0.0.0.0:7345"],
     ] {
         let output = timeout(
             DEADLINE,
@@ -390,7 +450,40 @@ async fn aws_configuration_requires_explicit_mode() {
     }
 }
 
-async fn capture_put(listener: &TcpListener) -> (String, Value) {
+#[tokio::test]
+async fn cli_lists_all_table_pages() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let serve = async {
+        let (_, first) = capture_request(
+            &endpoint,
+            "200 OK",
+            r#"{"TableNames":["alpha"],"LastEvaluatedTableName":"alpha"}"#,
+        )
+        .await;
+        assert_eq!(first, serde_json::json!({}));
+        let (_, second) = capture_request(&endpoint, "200 OK", r#"{"TableNames":["beta"]}"#).await;
+        assert_eq!(second["ExclusiveStartTableName"], "alpha");
+        capture_request(
+            &endpoint,
+            "400 Bad Request",
+            r#"{"__type":"AccessDeniedException","message":"List access denied"}"#,
+        )
+        .await;
+    };
+    let (output, served) = tokio::join!(
+        run_cli(addr, b"list-tables\nlist-tables\nuse beta\nexit\n"),
+        timeout(DEADLINE, serve),
+    );
+    assert!(output.status.success(), "{:?}", output);
+    served.unwrap();
+    assert_eq!(output.stdout, b"alpha\nbeta\nOK\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("ListTables failed"));
+    assert!(stderr.contains("List access denied"));
+}
+
+async fn capture_request(listener: &TcpListener, status: &str, response: &str) -> (String, Value) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut authorization = String::new();
@@ -411,7 +504,7 @@ async fn capture_put(listener: &TcpListener) -> (String, Value) {
     }
     let mut body = vec![0; length.unwrap()];
     stream.read_exact(&mut body).await.unwrap();
-    stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    stream.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
     (authorization, serde_json::from_slice(&body).unwrap())
 }
 

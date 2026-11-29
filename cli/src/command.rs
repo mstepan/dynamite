@@ -1,14 +1,24 @@
-use std::{net::SocketAddr, ops::ControlFlow};
+use std::{
+    io::{self, Write},
+    net::SocketAddr,
+    ops::ControlFlow,
+};
 
 use anyhow::{Context, Result};
-use aws_sdk_dynamodb::{Client, types::AttributeValue};
+use aws_sdk_dynamodb::{
+    Client,
+    types::{
+        AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+        ScalarAttributeType,
+    },
+};
 use clap::{Parser, Subcommand};
 
 const KEY_ATTRIBUTE: &str = "key";
 const VALUE_ATTRIBUTE: &str = "value";
 
 #[derive(Parser)]
-#[command(about = "Read item commands from stdin and send them to Dynamite or AWS DynamoDB")]
+#[command(about = "Read commands from stdin and send them to Dynamite or AWS DynamoDB")]
 pub(super) struct CliStartupArgs {
     /// Use a different local loopback address (default: 127.0.0.1:7345).
     #[arg(long, conflicts_with = "aws")]
@@ -16,9 +26,6 @@ pub(super) struct CliStartupArgs {
     /// Use AWS DynamoDB with the standard AWS configuration and credentials.
     #[arg(long)]
     pub(super) aws: bool,
-    /// Use the named table. In AWS mode, defaults to dynamite.
-    #[arg(long, required_unless_present = "aws")]
-    pub(super) table: Option<String>,
 }
 
 #[derive(Parser)]
@@ -30,6 +37,23 @@ struct Input {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a table with a string partition key named `key`.
+    CreateTable {
+        #[arg(allow_hyphen_values = true)]
+        table: String,
+    },
+    /// List all tables.
+    ListTables,
+    /// Delete a table and its items.
+    DeleteTable {
+        #[arg(allow_hyphen_values = true)]
+        table: String,
+    },
+    /// Select the table for item commands.
+    Use {
+        #[arg(allow_hyphen_values = true)]
+        table: String,
+    },
     /// Insert or replace a value.
     Put {
         #[arg(allow_hyphen_values = true)]
@@ -53,7 +77,7 @@ enum Command {
 
 pub(super) async fn execute_line(
     client: &Client,
-    table: &str,
+    table: &mut Option<String>,
     line: &str,
 ) -> Result<ControlFlow<()>> {
     let line = line.trim();
@@ -67,22 +91,70 @@ pub(super) async fn execute_line(
             return Ok(ControlFlow::Continue(()));
         }
     };
+    let selected_table = || {
+        table
+            .as_deref()
+            .context("Select a table with `use <table>`")
+    };
     match input.command {
+        Command::CreateTable { table } => {
+            client
+                .create_table()
+                .table_name(table)
+                .attribute_definitions(
+                    AttributeDefinition::builder()
+                        .attribute_name(KEY_ATTRIBUTE)
+                        .attribute_type(ScalarAttributeType::S)
+                        .build()
+                        .expect("the CLI sets both attribute definition fields"),
+                )
+                .key_schema(
+                    KeySchemaElement::builder()
+                        .attribute_name(KEY_ATTRIBUTE)
+                        .key_type(KeyType::Hash)
+                        .build()
+                        .expect("the CLI sets both key schema fields"),
+                )
+                .billing_mode(BillingMode::PayPerRequest)
+                .send()
+                .await
+                .context("CreateTable failed")?;
+        }
+        Command::ListTables => {
+            let mut names = client.list_tables().into_paginator().items().send();
+            while let Some(name) = names.try_next().await.context("ListTables failed")? {
+                writeln!(io::stdout(), "{name}")?;
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        Command::DeleteTable { table: name } => {
+            client
+                .delete_table()
+                .table_name(&name)
+                .send()
+                .await
+                .context("DeleteTable failed")?;
+            if table.as_ref() == Some(&name) {
+                *table = None;
+            }
+        }
+        Command::Use { table: name } => {
+            *table = Some(name);
+        }
         Command::Put { key, value } => {
             client
                 .put_item()
-                .table_name(table)
+                .table_name(selected_table()?)
                 .item(KEY_ATTRIBUTE, AttributeValue::S(key))
                 .item(VALUE_ATTRIBUTE, AttributeValue::S(value))
                 .send()
                 .await
                 .context("PutItem failed")?;
-            println!("OK");
         }
         Command::Get { key } => {
             let output = client
                 .get_item()
-                .table_name(table)
+                .table_name(selected_table()?)
                 .key(KEY_ATTRIBUTE, AttributeValue::S(key))
                 .send()
                 .await
@@ -96,19 +168,20 @@ pub(super) async fn execute_line(
             } else {
                 println!("(missing)");
             }
+            return Ok(ControlFlow::Continue(()));
         }
         Command::Delete { key } => {
             client
                 .delete_item()
-                .table_name(table)
+                .table_name(selected_table()?)
                 .key(KEY_ATTRIBUTE, AttributeValue::S(key))
                 .send()
                 .await
                 .context("DeleteItem failed")?;
-            println!("OK");
         }
         Command::Exit => return Ok(ControlFlow::Break(())),
     }
+    writeln!(io::stdout(), "OK")?;
     Ok(ControlFlow::Continue(()))
 }
 

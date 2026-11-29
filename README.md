@@ -2,7 +2,7 @@
 
 <img src="docs/images/dynamite.jpg" alt="Bundle of red dynamite sticks" width="420">
 
-Dynamite is a DynamoDB-inspired database written in Rust. It runs one local shard backed by `redb` and serves DynamoDB requests over loopback HTTP. The interactive CLI uses the official AWS SDK for Rust.
+Dynamite is a DynamoDB-inspired database written in Rust. It runs one shard backed by `redb` and serves DynamoDB requests over HTTP. Standalone launches listen on loopback by default. The interactive CLI uses the official AWS SDK for Rust.
 
 The long-term goal is for Dynamite to be a full replacement for AWS DynamoDB, so applications can use it with their existing DynamoDB clients and workflows.
 
@@ -34,23 +34,18 @@ Start the shard in one terminal. It opens or creates `shard.db` and listens at `
 cargo run --bin dynamite-shard -- shard.db
 ```
 
-A fresh shard has no tables. Create a table with the AWS CLI or SDK before using it. For the interactive text client, create a table with a String partition key named `key`. The AWS CLI command below uses a local endpoint and dummy credentials.
+A fresh shard has no tables. Start the CLI from another terminal.
 
 ```sh
-AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1 \
-  aws dynamodb create-table --endpoint-url http://127.0.0.1:7345 \
-  --table-name examples --billing-mode PAY_PER_REQUEST \
-  --attribute-definitions AttributeName=key,AttributeType=S \
-  --key-schema AttributeName=key,KeyType=HASH
+cargo run --bin dynamite-cli
 ```
 
-Connect from another terminal and enter one command per line.
-
-```sh
-cargo run --bin dynamite-cli -- --table examples
-```
+Enter one command per line. Create and select a table before writing items.
 
 ```text
+create-table examples
+list-tables
+use examples
 put user:42 Ada Lovelace
 get user:42
 delete user:42
@@ -58,9 +53,33 @@ help
 exit
 ```
 
+`create-table` uses on-demand billing and a string partition key named `key`. Use `delete-table examples` to remove the table and all its items.
+
 Keys are single text tokens and values can contain spaces. Enter `help put` for help with a specific command. Enter `exit` to leave the CLI or press Ctrl+C in the shard terminal to shut down the server. Use the same file path to reopen it.
 
 To use a different loopback address, pass `--listen` to `dynamite-shard` and `--addr` to `dynamite-cli`.
+
+## Run a shard in Docker
+
+Build and start the shard with Docker Compose.
+
+```sh
+docker compose up -d --build
+```
+
+Other services on the Compose network can reach `http://dynamite:7345`. `docker compose down` stops the shard and keeps `/data/shard.db` in the named volume.
+
+To run the shard with Docker directly, create a dedicated network and volume.
+
+```sh
+docker build -t dynamite .
+docker network create dynamite-net
+docker volume create dynamite-data
+docker run -d --name dynamite --network dynamite-net \
+  --mount source=dynamite-data,target=/data dynamite
+```
+
+Other containers on `dynamite-net` can use `http://dynamite:7345` as the DynamoDB endpoint. For clients on the host, add `-p 127.0.0.1:7345:7345` to `docker run` and use `http://127.0.0.1:7345`. Keep the Docker network limited to trusted containers because the endpoint accepts dummy credentials. Use `docker stop dynamite` for graceful shutdown.
 
 ## Connect with the AWS SDK for Rust
 
@@ -101,11 +120,13 @@ client.put_item()
     .send().await?;
 ```
 
-The local endpoint relies on loopback access and accepts dummy credentials. To use the CLI with AWS, select an existing table whose entire primary key is the string partition key `key`. The CLI uses the standard AWS region and credential configuration. In AWS mode, omitting `--table` selects `dynamite`.
+The shard endpoint accepts dummy credentials. To connect the CLI to AWS DynamoDB, start it in AWS mode. The CLI uses the standard AWS region and credential configuration.
 
 ```sh
-cargo run --bin dynamite-cli -- --aws --table my-table
+cargo run --bin dynamite-cli -- --aws
 ```
+
+Use `use my-table` to select a table whose entire primary key is the string partition key `key`. If you create a table on AWS, wait for it to become active before running item commands.
 
 ## Shard file compatibility
 

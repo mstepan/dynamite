@@ -30,11 +30,14 @@ type Shutdown<'a> = Pin<&'a mut dyn Future<Output = io::Result<()>>>;
 type Accept = dyn FnMut(&mut TaskContext<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>;
 
 #[derive(Parser)]
-#[command(about = "Serve a DynamoDB-compatible endpoint over loopback HTTP")]
+#[command(about = "Serve a DynamoDB-compatible endpoint over HTTP")]
 struct ShardStartupArgs {
     db_path: PathBuf,
     #[arg(long, default_value = "127.0.0.1:7345")]
     listen: SocketAddr,
+    /// Allow --listen outside loopback. The endpoint accepts dummy credentials.
+    #[arg(long)]
+    allow_non_loopback: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -53,8 +56,8 @@ async fn run(
     ready: &dyn Fn(SocketAddr),
 ) -> Result<()> {
     ensure!(
-        args.listen.ip().is_loopback(),
-        "--listen must use a loopback address"
+        args.listen.ip().is_loopback() || args.allow_non_loopback,
+        "--listen must use a loopback address unless --allow-non-loopback is set"
     );
 
     let shard = tokio::select! {

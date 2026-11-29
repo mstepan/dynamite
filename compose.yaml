@@ -1,0 +1,8 @@
+services:
+  dynamite:
+    build: .
+    volumes:
+      - dynamite-data:/data
+
+volumes:
+  dynamite-data:

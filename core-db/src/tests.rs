@@ -17,6 +17,7 @@ async fn shutdown_during_startup_does_not_open_storage() {
     let args = ShardStartupArgs {
         db_path: path.clone(),
         listen: "127.0.0.1:0".parse().unwrap(),
+        allow_non_loopback: false,
     };
     run(args, pin!(future::ready(Ok(()))), &|_| {
         panic!("shard became ready")
@@ -48,7 +49,11 @@ async fn startup_failures_do_not_announce_readiness() {
         ),
     ] {
         let error = run(
-            ShardStartupArgs { db_path, listen },
+            ShardStartupArgs {
+                db_path,
+                listen,
+                allow_non_loopback: false,
+            },
             pin!(future::pending()),
             &|_| panic!("shard became ready"),
         )
@@ -64,6 +69,7 @@ async fn server_shutdown_closes_an_open_http_connection() {
     let args = ShardStartupArgs {
         db_path: dir.path().join("shard.db"),
         listen: "127.0.0.1:0".parse().unwrap(),
+        allow_non_loopback: false,
     };
     let (ready, mut address) = watch::channel(None);
     let (stop, shutdown) = oneshot::channel();
