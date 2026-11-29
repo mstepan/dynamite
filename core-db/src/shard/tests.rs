@@ -1,12 +1,13 @@
 use std::{env, io::Write, process::Stdio, time::Duration};
 
-use dynamite::Shard;
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     time::timeout,
 };
+
+use super::Shard;
 
 #[tokio::test]
 async fn handles_missing_and_binary_keys() {
@@ -31,7 +32,12 @@ async fn acknowledged_mutations_survive_writer_process_kill() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("shard.db");
     let mut writer = Command::new(env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "writer_process", "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            "shard::tests::writer_process",
+            "--nocapture",
+        ])
         .env("DYNAMITE_RESTART_TEST_PATH", &path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

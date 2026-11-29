@@ -1,5 +1,8 @@
 //! Dynamite single-node key-value storage.
 
+#[cfg(test)]
+mod tests;
+
 use std::{path::Path, sync::Arc};
 
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
@@ -11,13 +14,13 @@ const ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("items");
 ///
 /// Dropping a shard may flush storage synchronously. A write can still commit
 /// if its future is dropped after the blocking task starts.
-pub struct Shard {
+pub(super) struct Shard {
     database: Arc<Database>,
 }
 
 impl Shard {
     /// Opens or creates a shard at `path`.
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+    pub(super) async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref().to_owned();
         let database = run_blocking(move || {
             let database = Database::create(path)?;
@@ -34,7 +37,7 @@ impl Shard {
     }
 
     /// Inserts or replaces a value and returns after the change is durable.
-    pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+    pub(super) async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         let value = value.to_vec();
         self.write(key, move |table, key| {
             table.insert(key, value.as_slice())?;
@@ -44,7 +47,7 @@ impl Shard {
     }
 
     /// Returns the committed value for `key`, if present.
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub(super) async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         let database = Arc::clone(&self.database);
         let key = key.to_vec();
         run_blocking(move || {
@@ -58,7 +61,7 @@ impl Shard {
     }
 
     /// Durably removes `key`. An absent key also returns success.
-    pub async fn delete(&self, key: &[u8]) -> Result<(), Error> {
+    pub(super) async fn delete(&self, key: &[u8]) -> Result<(), Error> {
         self.write(key, |table, key| {
             table.remove(key)?;
             Ok(())
@@ -89,7 +92,7 @@ impl Shard {
 /// A failure in the shard's storage or blocking task.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct Error(#[source] Box<dyn std::error::Error + Send + Sync>);
+pub(super) struct Error(#[source] Box<dyn std::error::Error + Send + Sync>);
 
 async fn run_blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, redb::Error> + Send + 'static,

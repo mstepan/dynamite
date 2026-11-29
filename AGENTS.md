@@ -16,6 +16,6 @@
 - Use the Rust and Cargo version pinned in `rust-toolchain.toml` and Tokio as the async runtime. Run synchronous storage calls on Tokio's blocking pool.
 - Define library errors with `thiserror`. Executable `main` functions may return `anyhow::Result<()>`.
 - Use rustfmt for formatting (`cargo fmt --all`) and check formatting with `cargo fmt --all --check`.
-- Use Clippy for static analysis with `cargo clippy --locked --all-targets -- -D warnings`.
-- Use cargo-nextest for test runs. Run the full suite with `cargo nextest run --locked`.
+- Use Clippy for static analysis with `cargo clippy --workspace --locked --all-targets -- -D warnings`.
+- Use cargo-nextest for test runs. Run the full suite with `cargo nextest run --workspace --locked`.
 - Keep the process restart test when changing persistence or the point at which a mutation returns success.
