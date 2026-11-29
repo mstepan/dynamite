@@ -4,6 +4,8 @@
 
 Dynamite is a DynamoDB-inspired database written in Rust. It runs one local key-value shard backed by `redb`. A separate interactive CLI connects over loopback TCP using newline-delimited JSON.
 
+The long-term goal is for Dynamite to be a full replacement for AWS DynamoDB, so applications can use it with their existing DynamoDB clients and workflows. The first compatibility milestone targets item reads and writes on one preconfigured table.
+
 ## Getting started
 
 The project pins Rust and Cargo 1.100.1 and uses the Rust 2024 edition. Install [rustup](https://rustup.rs/) and [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/), then run these checks from the project root.
@@ -55,4 +57,5 @@ Future milestones will explore Raft for per-shard replication, a consistent hash
 - [Single-node storage design](docs/superpowers/specs/2026-11-29-single-node-storage-design.md)
 - [Local shard CLI design](docs/superpowers/specs/2026-11-29-local-shard-cli-design.md)
 - [Shard and client workspace design](docs/superpowers/specs/2026-11-29-shard-client-workspace-design.md)
+- [DynamoDB item API design](docs/superpowers/specs/2026-11-29-dynamodb-item-api-design.md)
 - [DynamoDB paper](https://www.usenix.org/system/files/atc22-elhemali.pdf)
