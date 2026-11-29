@@ -83,7 +83,7 @@ Other containers on `dynamite-net` can use `http://dynamite:7345` as the DynamoD
 
 ## Connect with the AWS SDK for Rust
 
-Dynamite supports `CreateTable`, `DescribeTable`, `ListTables`, `DeleteTable`, `PutItem`, `GetItem`, `UpdateItem`, and `DeleteItem`. Item writes support condition expressions and DynamoDB return values. `GetItem` supports projection expressions. Items can contain scalars, maps, lists, and sets. A table has a partition key and may have a sort key. Each can be String, Number, or Binary. The example creates a table with a String partition key and a Number sort key, then writes an item.
+Dynamite supports `CreateTable`, `DescribeTable`, `ListTables`, `DeleteTable`, `PutItem`, `GetItem`, `UpdateItem`, and `DeleteItem`. Item writes support condition expressions and DynamoDB return values. `GetItem` supports projection expressions. Items can contain scalars, maps, lists, and sets. Base-table `Query` and sequential `Scan` support filters, projections, count-only reads, and SDK pagination. A table has a partition key and may have a sort key. Each can be String, Number, or Binary. The example creates a table with a String partition key and a Number sort key, then writes an item.
 ```rust
 use aws_sdk_dynamodb::{Client, Config, config::{BehaviorVersion, Credentials, Region}};
 use aws_sdk_dynamodb::types::{
@@ -130,7 +130,7 @@ Use `use my-table` to select a table whose entire primary key is the string part
 
 ## Shard file compatibility
 
-Start this version with a new file. Open shard files from older versions with the binary that created them.
+Start this version with a new shard file. The ordered numeric sort-key encoding changes the shard format. Open older files with the binary that created them.
 
 ## Workspace
 
@@ -148,5 +148,6 @@ Future milestones will explore Raft for per-shard replication, a consistent hash
 - [Shard and client workspace design](docs/superpowers/specs/2026-11-29-shard-client-workspace-design.md)
 - [DynamoDB item API design](docs/superpowers/specs/2026-11-29-dynamodb-item-api-design.md)
 - [DynamoDB item types and expressions](docs/superpowers/specs/2026-11-29-item-expressions-design.md)
+- [Base-table Query and Scan](docs/superpowers/specs/2026-11-29-query-and-scan-design.md)
 - [Named tables on a single shard](docs/superpowers/specs/2026-11-29-single-shard-tables-design.md)
 - [DynamoDB paper](https://www.usenix.org/system/files/atc22-elhemali.pdf)

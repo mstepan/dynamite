@@ -66,46 +66,119 @@ impl KeySchema {
             ));
         }
 
-        let partition = self.partition.encode(item, 2048)?;
+        let mut key = self.partition_prefix(self.partition.value(item)?)?;
+        if let Some(sort) = &self.sort {
+            key.extend(sort.sort_bytes(sort.value(item)?)?);
+        }
+        Ok(key)
+    }
+
+    pub(super) fn partition_prefix(&self, value: &AttributeValue) -> Result<Vec<u8>, Invalid> {
+        let partition = self.partition.bytes(value, 2048, false)?;
         // The partition length makes the prefix unambiguous even for binary keys.
         let mut key = (partition.len() as u16).to_be_bytes().to_vec();
         key.extend_from_slice(&partition);
+        Ok(key)
+    }
+
+    pub(super) fn extract_key(&self, item: &Item) -> Result<Item, Invalid> {
+        let mut key = Item::from([(
+            self.partition.name.clone(),
+            self.partition.value(item)?.clone(),
+        )]);
         if let Some(sort) = &self.sort {
-            key.extend(sort.encode(item, 1024)?);
+            key.insert(sort.name.clone(), sort.value(item)?.clone());
         }
         Ok(key)
+    }
+
+    pub(super) fn is_key(&self, name: &str) -> bool {
+        self.partition.name == name || self.sort.as_ref().is_some_and(|sort| sort.name == name)
     }
 }
 
 impl KeyAttribute {
-    fn encode(&self, item: &Item, limit: usize) -> Result<Vec<u8>, Invalid> {
-        let bytes = match (self.scalar, item.get(&self.name)) {
-            (ScalarAttributeType::Str, Some(AttributeValue::Str(value))) => {
-                value.as_bytes().to_vec()
-            }
-            (ScalarAttributeType::Binary, Some(AttributeValue::Binary(value))) => binary(value)?,
-            (ScalarAttributeType::Number, Some(AttributeValue::Number(value))) => {
+    fn value<'a>(&self, item: &'a Item) -> Result<&'a AttributeValue, Invalid> {
+        item.get(&self.name)
+            .ok_or(Invalid("Missing primary key attribute"))
+    }
+
+    fn bytes(
+        &self,
+        value: &AttributeValue,
+        limit: usize,
+        allow_empty: bool,
+    ) -> Result<Vec<u8>, Invalid> {
+        let bytes = match (self.scalar, value) {
+            (ScalarAttributeType::Str, AttributeValue::Str(value)) => value.as_bytes().to_vec(),
+            (ScalarAttributeType::Binary, AttributeValue::Binary(value)) => binary(value)?,
+            (ScalarAttributeType::Number, AttributeValue::Number(value)) => {
                 number(value)?.0.into_bytes()
             }
-            (_, None) => return Err(Invalid("Missing primary key attribute")),
             _ => {
                 return Err(Invalid(
                     "Primary key attribute type does not match the table schema",
                 ));
             }
         };
-        if !(1..=limit).contains(&bytes.len()) {
+        if bytes.len() > limit || (!allow_empty && bytes.is_empty()) {
             return Err(Invalid("Primary key attribute length is out of range"));
         }
         Ok(bytes)
     }
+
+    pub(super) fn sort_bytes(&self, value: &AttributeValue) -> Result<Vec<u8>, Invalid> {
+        let bytes = self.bytes(value, 1024, false)?;
+        if matches!(self.scalar, ScalarAttributeType::Number) {
+            Ok(ordered_number(&bytes))
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    pub(super) fn sort_prefix(&self, value: &AttributeValue) -> Result<Vec<u8>, Invalid> {
+        if matches!(self.scalar, ScalarAttributeType::Number) {
+            return Err(Invalid("begins_with requires a String or Binary sort key"));
+        }
+        self.bytes(value, 1024, true)
+    }
+}
+
+fn ordered_number(canonical: &[u8]) -> Vec<u8> {
+    if canonical == b"0" {
+        return vec![1];
+    }
+    let canonical = std::str::from_utf8(canonical).expect("normalized numbers use ASCII");
+    let negative = canonical.starts_with('-');
+    let unsigned = canonical.trim_start_matches('-');
+    let (digits, scale) = unsigned.split_once('e').unwrap_or((unsigned, "0"));
+    let scale: i32 = scale
+        .parse()
+        .expect("normalized number has a decimal exponent");
+    let biased_exponent = (scale + digits.len() as i32 - 1 + 130) as u8;
+    let mut key = vec![b'0'; 40];
+    key[0] = if negative { 0 } else { 2 };
+    key[1] = biased_exponent;
+    key[2..2 + digits.len()].copy_from_slice(digits.as_bytes());
+    if negative {
+        // Reversing the magnitude places larger negative magnitudes first.
+        for byte in &mut key[1..] {
+            *byte = !*byte;
+        }
+    }
+    key
 }
 
 pub(crate) fn normalize_item(item: &mut Item) -> Result<(), Invalid> {
-    if map_size(item, 0)? > MAX_ITEM_SIZE {
+    item_size(item).map(|_| ())
+}
+
+pub(super) fn item_size(item: &mut Item) -> Result<usize, Invalid> {
+    let size = map_size(item, 0)?;
+    if size > MAX_ITEM_SIZE {
         return Err(Invalid("Item exceeds 400 KiB"));
     }
-    Ok(())
+    Ok(size)
 }
 
 fn map_size(item: &mut Item, depth: usize) -> Result<usize, Invalid> {

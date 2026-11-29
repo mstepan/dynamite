@@ -624,3 +624,62 @@ async fn sdk_reads_update_attributes_and_conditional_failure_items() {
     );
     stop_shard(&mut server).await;
 }
+
+#[tokio::test]
+async fn sdk_paginates_query_and_scan() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let client = sdk(addr);
+    client
+        .create_table()
+        .table_name(TEXT_TABLE)
+        .attribute_definitions(attribute("pk", ScalarAttributeType::S))
+        .attribute_definitions(attribute("sk", ScalarAttributeType::N))
+        .key_schema(key_element("pk", KeyType::Hash))
+        .key_schema(key_element("sk", KeyType::Range))
+        .billing_mode(BillingMode::PayPerRequest)
+        .send()
+        .await
+        .unwrap();
+    for (n, included) in [("2", true), ("-1", false), ("1", true)] {
+        client
+            .put_item()
+            .table_name(TEXT_TABLE)
+            .item("pk", AttributeValue::S("records".into()))
+            .item("sk", AttributeValue::N(n.into()))
+            .item("flag", AttributeValue::Bool(included))
+            .send()
+            .await
+            .unwrap();
+    }
+    let mut query = client
+        .query()
+        .table_name(TEXT_TABLE)
+        .key_condition_expression("pk = :pk")
+        .filter_expression("flag = :kept")
+        .expression_attribute_values(":pk", AttributeValue::S("records".into()))
+        .expression_attribute_values(":kept", AttributeValue::Bool(true))
+        .projection_expression("sk")
+        .limit(1)
+        .into_paginator()
+        .items()
+        .send();
+    for expected in ["1", "2"] {
+        let item = query.try_next().await.unwrap().unwrap();
+        assert_eq!(item.get("sk"), Some(&AttributeValue::N(expected.into())));
+        assert_eq!(item.len(), 1);
+    }
+    assert!(query.try_next().await.unwrap().is_none());
+    let mut scan = client
+        .scan()
+        .table_name(TEXT_TABLE)
+        .limit(1)
+        .into_paginator()
+        .items()
+        .send();
+    for _ in 0..3 {
+        assert!(scan.try_next().await.unwrap().is_some());
+    }
+    assert!(scan.try_next().await.unwrap().is_none());
+    stop_shard(&mut server).await;
+}

@@ -276,7 +276,7 @@ async fn validates_requests_before_accessing_storage() {
     for (route, operation) in [
         ("GET /", "GetItem"),
         ("POST /wrong", "GetItem"),
-        ("POST /", "Scan"),
+        ("POST /", "BatchGetItem"),
     ] {
         let (status, error) = http_call(addr, route, operation, "{}").await;
         assert_eq!(status, 400);
@@ -1125,5 +1125,523 @@ async fn rejects_invalid_item_expressions_without_mutation() {
         call(addr, "GetItem", json!({"TableName":"records","Key":key})).await,
         (200, json!({"Item":item}))
     );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn query_orders_numbers_and_resumes_after_a_deleted_cursor() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("items.db");
+    let (mut server, addr) = start_shard(&path).await;
+    assert_eq!(call(addr, "CreateTable", json!({
+        "TableName":"records", "BillingMode":"PAY_PER_REQUEST",
+        "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],
+        "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}]
+    })).await.0, 200);
+    for number in ["10", "-2", "2", "-10", "0"] {
+        assert_eq!(
+            call(
+                addr,
+                "PutItem",
+                json!({
+                    "TableName":"records","Item":{"pk":{"S":"a"},"sk":{"N":number}}
+                })
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let mut query = json!({
+        "TableName":"records","KeyConditionExpression":"pk = :pk",
+        "ExpressionAttributeValues":{":pk":{"S":"a"}},"Limit":2
+    });
+    let (status, first) = call(addr, "Query", query.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        first["Items"],
+        json!([
+            {"pk":{"S":"a"},"sk":{"N":"-1e1"}}, {"pk":{"S":"a"},"sk":{"N":"-2"}}
+        ])
+    );
+    let cursor = first["LastEvaluatedKey"].clone();
+    assert_eq!(cursor, json!({"pk":{"S":"a"},"sk":{"N":"-2"}}));
+    assert_eq!(
+        call(
+            addr,
+            "DeleteItem",
+            json!({"TableName":"records","Key":cursor})
+        )
+        .await
+        .0,
+        200
+    );
+    query["ExclusiveStartKey"] = cursor;
+    let (status, second) = call(addr, "Query", query.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        second["Items"],
+        json!([{"pk":{"S":"a"},"sk":{"N":"0"}},{"pk":{"S":"a"},"sk":{"N":"2"}}])
+    );
+    query.as_object_mut().unwrap().remove("ExclusiveStartKey");
+    query["ScanIndexForward"] = json!(false);
+    let (status, reverse) = call(addr, "Query", query).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        reverse["Items"],
+        json!([{"pk":{"S":"a"},"sk":{"N":"1e1"}},{"pk":{"S":"a"},"sk":{"N":"2"}}])
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn scan_applies_limits_before_filtering_and_projection() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_text_table(addr, "records").await;
+    for (key, flag) in [("a", false), ("b", true)] {
+        assert_eq!(
+            call(
+                addr,
+                "PutItem",
+                json!({"TableName":"records","Item":{
+                    "key":{"S":key},"flag":{"BOOL":flag},"extra":{"S":"hidden"}
+                }})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let mut scan = json!({
+        "TableName":"records","Limit":1,"FilterExpression":"flag = :yes",
+        "ExpressionAttributeValues":{":yes":{"BOOL":true}},"ProjectionExpression":"flag"
+    });
+    assert_eq!(
+        call(addr, "Scan", scan.clone()).await,
+        (
+            200,
+            json!({
+                "Items":[],"Count":0,"ScannedCount":1,"LastEvaluatedKey":{"key":{"S":"a"}}
+            })
+        )
+    );
+    scan["ExclusiveStartKey"] = json!({"key":{"S":"a"}});
+    assert_eq!(
+        call(addr, "Scan", scan).await,
+        (
+            200,
+            json!({
+                "Items":[{"flag":{"BOOL":true}}],"Count":1,"ScannedCount":1,"LastEvaluatedKey":{"key":{"S":"b"}}
+            })
+        )
+    );
+    stop_shard(&mut server).await;
+}
+
+async fn create_sorted_table(addr: SocketAddr, name: &str, sort_type: &str) {
+    assert_eq!(call(addr, "CreateTable", json!({
+        "TableName":name, "BillingMode":"PAY_PER_REQUEST",
+        "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],
+        "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":sort_type}]
+    })).await.0, 200);
+}
+
+#[tokio::test]
+async fn query_seeks_string_and_binary_sort_ranges() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_sorted_table(addr, "records", "S").await;
+    create_sorted_table(addr, "binary", "B").await;
+    for (table, variant, values) in [
+        ("records", "S", vec!["a", "aa", "b", "é"]),
+        ("binary", "B", vec!["AA==", "/w==", "/wA=", "//8="]),
+    ] {
+        for value in values {
+            for partition in ["a", "ab", "b"] {
+                assert_eq!(
+                    call(
+                        addr,
+                        "PutItem",
+                        json!({
+                            "TableName":table,"Item":{"pk":{"S":partition},"sk":{(variant):value}}
+                        })
+                    )
+                    .await
+                    .0,
+                    200
+                );
+            }
+        }
+    }
+    for (expression, expected) in [
+        ("pk = :p AND sk = :bound", vec!["aa"]),
+        ("pk = :p AND sk < :bound", vec!["a"]),
+        ("sk <= :bound AND pk = :p", vec!["a", "aa"]),
+        ("pk = :p AND sk > :bound", vec!["b", "é"]),
+        ("pk = :p AND sk >= :bound", vec!["aa", "b", "é"]),
+        (":p = pk AND :bound < sk", vec!["b", "é"]),
+        ("pk = :p AND :bound <= sk", vec!["aa", "b", "é"]),
+        ("pk = :p AND :bound > sk", vec!["a"]),
+        ("pk = :p AND :bound >= sk", vec!["a", "aa"]),
+    ] {
+        let (status, page) = call(
+            addr,
+            "Query",
+            json!({
+                "TableName":"records", "KeyConditionExpression":expression,
+                "ExpressionAttributeValues":{":p":{"S":"a"},":bound":{"S":"aa"}},
+                "Select":"SPECIFIC_ATTRIBUTES","ProjectionExpression":"sk"
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(
+            page["Items"],
+            json!(
+                expected
+                    .into_iter()
+                    .map(|item| json!({"sk":{"S":item}}))
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(page["Count"], page["ScannedCount"]);
+    }
+    assert_eq!(
+        call(
+            addr,
+            "Query",
+            json!({
+                "TableName":"records","KeyConditionExpression":"pk = :p AND sk BETWEEN :lo AND :hi",
+                "ExpressionAttributeValues":{":p":{"S":"a"},":lo":{"S":"aa"},":hi":{"S":"b"}},
+                "Select":"COUNT"
+            })
+        )
+        .await,
+        (200, json!({"Count":2,"ScannedCount":2}))
+    );
+    assert_eq!(call(addr, "Query", json!({
+        "TableName":"binary","KeyConditionExpression":"#pk = :p AND begins_with(#sk,:prefix)",
+        "ExpressionAttributeNames":{"#pk":"pk","#sk":"sk"},
+        "ExpressionAttributeValues":{":p":{"S":"a"},":prefix":{"B":"/w=="}},
+        "ProjectionExpression":"#sk","ScanIndexForward":false,
+        "ExclusiveStartKey":{"pk":{"S":"a"},"sk":{"B":"//8="}},
+    })).await,(200,json!({"Count":2,"ScannedCount":2,"Items":[{"sk":{"B":"/wA="}},{"sk":{"B":"/w=="}}]})));
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn query_and_scan_size_pages_using_decoded_item_bytes() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_sorted_table(addr, "records", "N").await;
+    for sort in ["1", "2", "3", "4"] {
+        assert_eq!(call(addr, "PutItem", json!({
+            "TableName":"records","Item":{"pk":{"S":"a"},"sk":{"N":sort},"payload":{"B":"AAAA".repeat(100*1024)}}
+        })).await.0, 200);
+    }
+    for (op, mut body) in [
+        (
+            "Scan",
+            json!({"TableName":"records","Select":"COUNT","FilterExpression":"attribute_exists(absent)"}),
+        ),
+        (
+            "Query",
+            json!({"TableName":"records","Select":"COUNT","FilterExpression":"attribute_exists(absent)",
+                "KeyConditionExpression":"pk = :p", "ExpressionAttributeValues":{":p":{"S":"a"}}
+            }),
+        ),
+    ] {
+        let key = json!({"pk":{"S":"a"},"sk":{"N":"3"}});
+        assert_eq!(
+            call(addr, op, body.clone()).await,
+            (
+                200,
+                json!({
+                    "Count":0,"ScannedCount":3,"LastEvaluatedKey":key
+                })
+            )
+        );
+        body["ExclusiveStartKey"] = key;
+        assert_eq!(
+            call(addr, op, body).await,
+            (200, json!({"Count":0,"ScannedCount":1}))
+        );
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn query_and_scan_validate_base_table_requests() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_sorted_table(addr, "records", "N").await;
+    let valid = json!({"TableName":"records","KeyConditionExpression":"pk = :p","ExpressionAttributeValues":{":p":{"S":"a"}}});
+    for (field, value) in [
+        ("Limit", json!(0)),
+        ("Select", json!("SPECIFIC_ATTRIBUTES")),
+        (
+            "ExclusiveStartKey",
+            json!({"pk":{"S":"other"},"sk":{"N":"0"}}),
+        ),
+        (
+            "ExclusiveStartKey",
+            json!({"pk":{"S":"a"},"other":{"N":"0"}}),
+        ),
+        ("ExclusiveStartKey", json!({"pk":{"S":"a"}})),
+        ("ProjectionExpression", json!("a, a.b")),
+        ("FilterExpression", json!("attribute_exists(pk)")),
+        ("FilterExpression", json!("attribute_exists(")),
+        ("IndexName", json!("other")),
+    ] {
+        let mut body = valid.clone();
+        body[field] = value;
+        let (status, error) = call(addr, "Query", body).await;
+        assert_eq!(status, 400, "{field}");
+        assert_eq!(error["__type"], "ValidationException");
+    }
+    for (condition, values) in [
+        ("pk = ", json!({})),
+        ("pk <> :p", json!({":p":{"S":"a"}})),
+        ("pk.x = :p", json!({":p":{"S":"a"}})),
+        ("pk = :p", json!({":p":{"N":"1"}})),
+        ("pk = :p", json!({":p":{"S":"a"},":unused":{"S":"x"}})),
+        ("sk > :n", json!({":n":{"N":"1"}})),
+        ("pk = :p OR sk > :n", json!({":p":{"S":"a"},":n":{"N":"1"}})),
+        (
+            "pk = :p AND sk <> :n",
+            json!({":p":{"S":"a"},":n":{"N":"1"}}),
+        ),
+        (
+            "pk = :p AND sk > :n",
+            json!({":p":{"S":"a"},":n":{"S":"1"}}),
+        ),
+        (
+            "pk = :p AND sk BETWEEN :a AND :b",
+            json!({":p":{"S":"a"},":a":{"S":"a"},":b":{"S":"b"}}),
+        ),
+        (
+            "pk = :p AND begins_with(sk,:prefix)",
+            json!({":p":{"S":"a"},":prefix":{"S":"1"}}),
+        ),
+        (
+            "pk = :p AND sk = :n AND sk > :n",
+            json!({":p":{"S":"a"},":n":{"N":"1"}}),
+        ),
+    ] {
+        let (status, error) = call(addr, "Query", json!({
+            "TableName":"records","KeyConditionExpression":condition,"ExpressionAttributeValues":values
+        })).await;
+        assert_eq!(status, 400, "{condition}");
+        assert_eq!(error["__type"], "ValidationException");
+    }
+    for (filter, extra) in [
+        (
+            "NOT (contains(label,:word) OR attribute_exists(pk))",
+            json!({":word":{"S":"sample"}}),
+        ),
+        (
+            "attribute_exists(flag) AND size(pk) > :size",
+            json!({":size":{"N":"1"}}),
+        ),
+        ("amount BETWEEN :lo AND pk", json!({":lo":{"S":"a"}})),
+        (
+            "amount IN (:candidate, pk)",
+            json!({":candidate":{"S":"a"}}),
+        ),
+        ("attribute_type(sk,:type)", json!({":type":{"S":"N"}})),
+    ] {
+        let mut body = valid.clone();
+        body["FilterExpression"] = json!(filter);
+        body["ExpressionAttributeValues"]
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, error) = call(addr, "Query", body).await;
+        assert_eq!(status, 400, "{filter}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("filters cannot reference")
+        );
+    }
+    let (status, error) = call(
+        addr,
+        "Query",
+        json!({
+            "TableName":"records","KeyConditionExpression":"pk = :p",
+            "ExpressionAttributeValues":{":p":{"S":"a"}},
+            "ExclusiveStartKey":{"pk":{"S":"a"},"sk":{"S":"wrong"}}
+        }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("type does not match")
+    );
+
+    create_sorted_table(addr, "strings", "S").await;
+    let (status, error) = call(addr, "Query", json!({
+        "TableName":"strings","KeyConditionExpression":"pk = :p AND sk BETWEEN :lo AND :hi",
+        "ExpressionAttributeValues":{":p":{"S":"a"},":lo":{"S":"a"},":hi":{"S":"z".repeat(1025)}}
+    })).await;
+    assert_eq!(status, 400);
+    assert_eq!(error["__type"], "ValidationException");
+    let (status, error) = call(
+        addr,
+        "Scan",
+        json!({
+            "TableName":"records","Select":"COUNT","ProjectionExpression":"pk"
+        }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error["__type"], "ValidationException");
+    for (op, request, expected) in [
+        (
+            "Query",
+            json!({"TableName":"records"}),
+            "ValidationException",
+        ),
+        (
+            "Scan",
+            json!({"TableName":"missing"}),
+            "ResourceNotFoundException",
+        ),
+        ("Scan", json!({"TableName":"x"}), "ValidationException"),
+        (
+            "Scan",
+            json!({"TableName":"records","Limit":null}),
+            "ValidationException",
+        ),
+        (
+            "Scan",
+            json!({"TableName":"records","TotalSegments":2,"Segment":0}),
+            "ValidationException",
+        ),
+    ] {
+        let (status, error) = call(addr, op, request).await;
+        assert_eq!(status, 400);
+        assert_eq!(error["__type"], expected);
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn reads_number_key_extremes_after_restart() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("items.db");
+    let (mut server, addr) = start_shard(&path).await;
+    create_sorted_table(addr, "records", "N").await;
+    let values = [
+        "-9e125",
+        "-1.1",
+        "-1.01",
+        "-1e-130",
+        "0",
+        "1e-130",
+        "1.01",
+        "1.1",
+        "99999999999999999999999999999999999999",
+        "9e125",
+    ];
+    for value in values.into_iter().rev() {
+        assert_eq!(call(addr, "PutItem", json!({
+            "TableName":"records","Item":{"pk":{"S":"a"},"sk":{"N":value},"literal":{"S":value}}
+        })).await.0, 200);
+    }
+    assert_eq!(call(addr, "UpdateItem", json!({
+        "TableName":"records","Key":{"pk":{"S":"a"},"sk":{"N":"1.010"}},
+        "UpdateExpression":"SET flag = :on","ExpressionAttributeValues":{":on":{"BOOL":true}}
+    })).await.0, 200);
+    stop_shard(&mut server).await;
+    let (mut server, addr) = start_shard(&path).await;
+    let (status, page) = call(addr, "Query", json!({
+        "TableName":"records","KeyConditionExpression":"pk = :pk","ExpressionAttributeValues":{":pk":{"S":"a"}},
+        "Select":"ALL_ATTRIBUTES","ConsistentRead":true
+    })).await;
+    assert_eq!(status, 200);
+    let items = page["Items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["literal"]["S"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        values
+    );
+    assert_eq!(items[6]["flag"], json!({"BOOL":true}));
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn reports_invalid_stored_rows_as_read_errors() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("items.db");
+    let (mut server, addr) = start_shard(&path).await;
+    for table in ["no-partition", "no-sort", "bad-value"] {
+        create_sorted_table(addr, table, "N").await;
+    }
+    stop_shard(&mut server).await;
+    let database = Database::open(&path).unwrap();
+    let tx = database.begin_write().unwrap();
+    for (table, item) in [
+        ("items:no-partition", r#"{"sk":{"N":"1"}}"#),
+        ("items:no-sort", r#"{"pk":{"S":"a"}}"#),
+        (
+            "items:bad-value",
+            r#"{"pk":{"S":"a"},"sk":{"N":"1"},"null":{"NULL":false}}"#,
+        ),
+    ] {
+        tx.open_table(TableDefinition::<&[u8], &str>::new(table))
+            .unwrap()
+            .insert(b"stored".as_slice(), item)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(database);
+    let (mut server, addr) = start_shard(&path).await;
+    for table in ["no-partition", "no-sort", "bad-value"] {
+        let (status, error) = call(addr, "Scan", json!({"TableName":table})).await;
+        assert_eq!(status, 500);
+        assert_eq!(error["__type"], "InternalServerError");
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn query_handles_cursor_at_end_of_singleton_range_in_both_directions() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_sorted_table(addr, "records", "N").await;
+    for (pk, sk) in [("a", "2"), ("b", "1"), ("b", "2"), ("b", "3"), ("c", "2")] {
+        let item = json!({"pk":{"S":pk},"sk":{"N":sk}});
+        assert_eq!(
+            call(addr, "PutItem", json!({"TableName":"records","Item":item}))
+                .await
+                .0,
+            200
+        );
+    }
+    for forward in [true, false] {
+        let mut query = json!({
+            "TableName":"records","KeyConditionExpression":"pk = :p AND sk = :s",
+            "ExpressionAttributeValues":{":p":{"S":"b"},":s":{"N":"2"}},
+            "ScanIndexForward":forward,"Limit":1,
+        });
+        let (_, first) = call(addr, "Query", query.clone()).await;
+        assert_eq!(
+            first["LastEvaluatedKey"],
+            json!({"pk":{"S":"b"},"sk":{"N":"2"}})
+        );
+        query["ExclusiveStartKey"] = first["LastEvaluatedKey"].clone();
+        assert_eq!(
+            call(addr, "Query", query).await,
+            (200, json!({"Items":[],"Count":0,"ScannedCount":0}))
+        );
+    }
     stop_shard(&mut server).await;
 }

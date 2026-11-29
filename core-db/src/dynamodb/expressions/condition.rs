@@ -1,3 +1,5 @@
+mod key_conditions;
+
 use std::{cmp::Ordering, sync::Arc};
 
 use super::{
@@ -26,6 +28,7 @@ enum Operand {
     Size(Path),
 }
 
+#[derive(Clone, Copy)]
 enum Compare {
     Eq,
     Ne,

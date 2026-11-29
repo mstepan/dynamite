@@ -12,7 +12,7 @@ use crate::shard::Error;
 
 #[derive(Default, Deserialize)]
 #[serde(try_from = "String")]
-struct NoReturn;
+pub(super) struct NoReturn;
 
 impl TryFrom<String> for NoReturn {
     type Error = Invalid;
@@ -26,7 +26,7 @@ impl TryFrom<String> for NoReturn {
     }
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)

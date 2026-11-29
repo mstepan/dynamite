@@ -1,6 +1,9 @@
 use std::{env, io::Write, pin::pin, process::Stdio, sync::Arc, time::Duration};
 
-use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{
@@ -288,4 +291,31 @@ async fn writer_process() {
     // Keep the database open until the parent kills us or closes its pipe.
     std::io::stdin().read_line(&mut String::new()).unwrap();
     drop(shard);
+}
+
+#[tokio::test]
+async fn rejects_item_expression_shards_even_when_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    let old_catalog = TableDefinition::<&str, &str>::new("catalog_v1");
+    let database = Database::create(&path).unwrap();
+    let write = database.begin_write().unwrap();
+    write.open_table(old_catalog).unwrap();
+    write.commit().unwrap();
+    drop(database);
+
+    assert!(matches!(
+        Shard::open(&path).await,
+        Err(super::Error::UnsupportedFormat)
+    ));
+    let database = Database::open(&path).unwrap();
+    assert!(
+        database
+            .begin_read()
+            .unwrap()
+            .open_table(old_catalog)
+            .unwrap()
+            .is_empty()
+            .unwrap()
+    );
 }

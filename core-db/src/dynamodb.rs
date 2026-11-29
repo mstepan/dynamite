@@ -1,6 +1,7 @@
 mod expressions;
 mod items;
 mod keys;
+mod read_page;
 mod tables;
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -17,6 +18,8 @@ use crate::shard::{Error, Shard};
 pub(crate) use items::Write;
 use items::{DeleteItem, GetItem, PutItem, UpdateItem};
 pub(crate) use keys::{Invalid, Item, normalize_item};
+pub(crate) use read_page::{Page, ReadPage};
+use read_page::{Query, Scan};
 pub(crate) use tables::Table;
 use tables::{CreateTable, ListTables, TableName};
 
@@ -158,6 +161,16 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
         Some("DynamoDB_20120810.GetItem") => decode::<GetItem>(&body)?.execute(shard).await,
         Some("DynamoDB_20120810.DeleteItem") => decode::<DeleteItem>(&body)?.execute(shard).await,
         Some("DynamoDB_20120810.UpdateItem") => decode::<UpdateItem>(&body)?.execute(shard).await,
+        Some("DynamoDB_20120810.Query") => decode::<Query>(&body)?
+            .execute(shard)
+            .await
+            .map(|page| json!(page))
+            .map_err(ApiError::from),
+        Some("DynamoDB_20120810.Scan") => decode::<Scan>(&body)?
+            .execute(shard, None, true)
+            .await
+            .map(|page| json!(page))
+            .map_err(ApiError::from),
         _ => Err(ApiError::UnknownOperation),
     }
 }

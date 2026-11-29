@@ -15,9 +15,9 @@ use redb::{
 };
 use tokio::task::spawn_blocking;
 
-use crate::dynamodb::{Invalid, Item, Table, Write};
+use crate::dynamodb::{Invalid, Item, Page, ReadPage, Table, Write};
 
-const CATALOG: TableDefinition<&str, &str> = TableDefinition::new("catalog_v1");
+const CATALOG: TableDefinition<&str, &str> = TableDefinition::new("catalog_v2");
 // Both previous formats used this name with a different type.
 const FORMAT_MARKER: TableDefinition<&str, ()> = TableDefinition::new("items");
 
@@ -33,6 +33,8 @@ pub(crate) enum Error {
     MissingItems,
     #[error("The conditional request failed")]
     ConditionFailed(Option<Item>),
+    #[error("Stored item is invalid: {0}")]
+    CorruptItem(Invalid),
     #[error(transparent)]
     Invalid(#[from] Invalid),
     #[error(transparent)]
@@ -136,6 +138,43 @@ impl Shard {
                         item.map(|item| serde_json::from_str(item.value()))
                             .transpose()
                             .map_err(Error::from)
+                    })
+                })
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn read_page(&self, name: String, request: ReadPage) -> Result<Page, Error> {
+        self.read(move |transaction| {
+            storage(transaction.open_table(CATALOG)).and_then(|catalog| {
+                let table = find_table(&catalog, &name)?;
+                let (start, end) = request.bounds(&table)?;
+                let bounds = (
+                    start.as_ref().map(Vec::as_slice),
+                    end.as_ref().map(Vec::as_slice),
+                );
+                storage(transaction.open_table(items_table(&items_name(&name)))).and_then(|items| {
+                    storage(items.range(bounds)).and_then(|mut entries| {
+                        let mut page = request.page();
+                        while let Some(entry) = if request.forward {
+                            entries.next()
+                        } else {
+                            entries.next_back()
+                        } {
+                            let keep_going = storage(entry).and_then(|(_, value)| {
+                                serde_json::from_str(value.value())
+                                    .map_err(Error::from)
+                                    .and_then(|item| {
+                                        page.evaluate(&request, &table, item)
+                                            .map_err(Error::CorruptItem)
+                                    })
+                            })?;
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                        Ok(page)
                     })
                 })
             })
