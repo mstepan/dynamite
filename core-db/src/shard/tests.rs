@@ -1,5 +1,7 @@
-use std::{env, io::Write, process::Stdio, time::Duration};
+use std::{env, io::Write, path::Path, process::Stdio, time::Duration};
 
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -9,6 +11,71 @@ use tokio::{
 
 use super::Shard;
 
+const LEGACY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("items");
+
+fn seed_legacy(path: &Path, rows: &[(&[u8], &[u8])]) {
+    let database = Database::create(path).unwrap();
+    let transaction = database.begin_write().unwrap();
+    {
+        let mut table = transaction.open_table(LEGACY).unwrap();
+        for &(key, value) in rows {
+            table.insert(key, value).unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+}
+
+#[tokio::test]
+async fn upgrades_legacy_items_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    seed_legacy(&path, &[(b"name", b"Ada")]);
+
+    let shard = Shard::open(&path).await.unwrap();
+    let item = shard.get(b"name").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&item).unwrap(),
+        json!({"key": {"S": "name"}, "value": {"S": "Ada"}}),
+    );
+    shard.delete(b"name").await.unwrap();
+    drop(shard);
+
+    let database = Database::open(&path).unwrap();
+    assert!(matches!(
+        database.begin_read().unwrap().open_table(LEGACY),
+        Err(redb::TableError::TableTypeMismatch(_))
+    ));
+    drop(database);
+    assert!(
+        Shard::open(&path)
+            .await
+            .unwrap()
+            .get(b"name")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failed_upgrade_preserves_the_legacy_table() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shard.db");
+    seed_legacy(&path, &[(b"a", b"valid"), (b"z", b"\xff")]);
+
+    assert!(Shard::open(&path).await.is_err());
+    let database = Database::open(&path).unwrap();
+    let table = database.begin_read().unwrap().open_table(LEGACY).unwrap();
+    assert_eq!(
+        table.get(b"a".as_slice()).unwrap().unwrap().value(),
+        b"valid"
+    );
+    assert_eq!(
+        table.get(b"z".as_slice()).unwrap().unwrap().value(),
+        b"\xff"
+    );
+}
+
 #[tokio::test]
 async fn handles_missing_and_binary_keys() {
     let dir = tempdir().unwrap();
@@ -17,8 +84,8 @@ async fn handles_missing_and_binary_keys() {
     shard.delete(b"missing").await.unwrap();
     assert_eq!(shard.get(b"missing").await.unwrap(), None);
 
-    shard.put(b"\x00\xff", b"").await.unwrap();
-    assert_eq!(shard.get(b"\x00\xff").await.unwrap(), Some(vec![]));
+    shard.put(b"\x00\xff", "").await.unwrap();
+    assert_eq!(shard.get(b"\x00\xff").await.unwrap(), Some(String::new()));
 }
 
 #[tokio::test]
@@ -59,14 +126,8 @@ async fn acknowledged_mutations_survive_writer_process_kill() {
     writer.kill().await.unwrap();
 
     let shard = Shard::open(&path).await.unwrap();
-    assert_eq!(
-        shard.get(b"inserted").await.unwrap(),
-        Some(b"value".to_vec())
-    );
-    assert_eq!(
-        shard.get(b"overwritten").await.unwrap(),
-        Some(b"new".to_vec())
-    );
+    assert_eq!(shard.get(b"inserted").await.unwrap(), Some("value".into()));
+    assert_eq!(shard.get(b"overwritten").await.unwrap(), Some("new".into()));
     assert_eq!(shard.get(b"deleted").await.unwrap(), None);
 }
 
@@ -77,10 +138,10 @@ async fn writer_process() {
         return;
     };
     let shard = Shard::open(path).await.unwrap();
-    shard.put(b"inserted", b"value").await.unwrap();
-    shard.put(b"overwritten", b"old").await.unwrap();
-    shard.put(b"overwritten", b"new").await.unwrap();
-    shard.put(b"deleted", b"value").await.unwrap();
+    shard.put(b"inserted", "value").await.unwrap();
+    shard.put(b"overwritten", "old").await.unwrap();
+    shard.put(b"overwritten", "new").await.unwrap();
+    shard.put(b"deleted", "value").await.unwrap();
     shard.delete(b"deleted").await.unwrap();
 
     println!("DYNAMITE_WRITES_ACKNOWLEDGED");

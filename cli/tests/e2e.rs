@@ -6,15 +6,32 @@ use std::{
     time::Duration,
 };
 
+use aws_sdk_dynamodb::{
+    Client,
+    config::{BehaviorVersion, Credentials, Region},
+    types::AttributeValue,
+};
+use serde_json::Value;
 use tempfile::tempdir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
     process::{Child, Command},
     time::timeout,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
+
+fn sdk(addr: SocketAddr) -> Client {
+    Client::from_conf(
+        aws_sdk_dynamodb::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("sdk-test", "sdk-test", None, None, "test"))
+            .endpoint_url(format!("http://{addr}"))
+            .build(),
+    )
+}
 
 fn shard() -> Command {
     // Workspace-wide tests build both binaries beside one another.
@@ -113,6 +130,80 @@ async fn cli_commands_survive_a_server_restart() {
     let output = run_cli(addr, b"get name\nget remove\n").await;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"Ada  Lovelace\n(missing)\n");
+    let client = sdk(addr);
+    for (key, expected) in [("name", Some("Ada  Lovelace")), ("remove", None)] {
+        let output = client
+            .get_item()
+            .table_name("dynamite")
+            .key("key", AttributeValue::S(key.into()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            output
+                .item()
+                .map(|item| item["value"].as_s().unwrap().as_str()),
+            expected
+        );
+    }
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn cli_and_sdk_share_the_table() {
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let client = sdk(addr);
+    client
+        .put_item()
+        .table_name("dynamite")
+        .item("key", AttributeValue::S("from-sdk".into()))
+        .item("value", AttributeValue::S("SDK value".into()))
+        .item("extra", AttributeValue::S("extra attribute".into()))
+        .send()
+        .await
+        .unwrap();
+    client
+        .put_item()
+        .table_name("dynamite")
+        .item("key", AttributeValue::S("no-value".into()))
+        .send()
+        .await
+        .unwrap();
+
+    let input = format!(
+        "get no-value\nput {} invalid\nget from-sdk\nput from-sdk new value\nexit\n",
+        "x".repeat(2049)
+    );
+    let output = run_cli(addr, input.as_bytes()).await;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SDK value\nOK\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("string `value`"));
+    assert!(stderr.contains("PutItem failed"));
+    assert!(stderr.contains("ValidationException"));
+
+    let item = client
+        .get_item()
+        .table_name("dynamite")
+        .key("key", AttributeValue::S("from-sdk".into()))
+        .consistent_read(true)
+        .send()
+        .await
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(item["value"], AttributeValue::S("new value".into()));
+    assert!(!item.contains_key("extra"));
+    let error = client
+        .get_item()
+        .table_name("other")
+        .key("key", AttributeValue::S("from-sdk".into()))
+        .send()
+        .await
+        .unwrap_err()
+        .into_service_error();
+    assert!(error.is_resource_not_found_exception());
     stop_shard(&mut server).await;
 }
 
@@ -153,72 +244,105 @@ async fn shard_rejects_non_loopback_addresses() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn ctrl_c_closes_idle_connections() {
+async fn aws_configuration_requires_explicit_mode() {
     let dir = tempdir().unwrap();
-    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
-    let mut connection = BufReader::new(TcpStream::connect(addr).await.unwrap()).lines();
-    connection
-        .get_mut()
-        .write_all(b"{\"op\":\"get\",\"key\":[]}\n")
-        .await
-        .unwrap();
-    assert!(
-        timeout(DEADLINE, connection.next_line())
+    let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = local.local_addr().unwrap().to_string();
+    let endpoint = format!("http://{}", aws.local_addr().unwrap());
+    for (args, listener, identity, table) in [
+        (
+            ["--addr", addr.as_str(), ""],
+            &local,
+            "dynamite-local",
+            "dynamite",
+        ),
+        (
+            ["--aws", "--table", "existing-table"],
+            &aws,
+            "fake-access-key",
+            "existing-table",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dynamite-cli"))
+            .args(args.into_iter().filter(|arg| !arg.is_empty()))
+            .env("AWS_ACCESS_KEY_ID", "fake-access-key")
+            .env("AWS_SECRET_ACCESS_KEY", "fake-secret-key")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_ENDPOINT_URL_DYNAMODB", &endpoint)
+            .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+            .env("AWS_CONFIG_FILE", dir.path().join("config"))
+            .env(
+                "AWS_SHARED_CREDENTIALS_FILE",
+                dir.path().join("credentials"),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"put name Ada\nexit\n")
             .await
-            .unwrap()
-            .unwrap()
-            .is_some()
-    );
-
-    stop_shard(&mut server).await;
-    assert_eq!(
-        timeout(DEADLINE, connection.next_line())
+            .unwrap();
+        let (authorization, body) = timeout(DEADLINE, capture_put(listener)).await.unwrap();
+        assert!(authorization.contains(&format!("Credential={identity}/")));
+        assert_eq!(body["TableName"], table);
+        let output = timeout(DEADLINE, child.wait_with_output())
             .await
-            .unwrap()
-            .unwrap(),
-        None
-    );
-}
-
-#[tokio::test]
-async fn malformed_and_oversized_requests_are_isolated() {
-    let dir = tempdir().unwrap();
-    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
-    let mut connection = BufReader::new(TcpStream::connect(addr).await.unwrap()).lines();
-    connection
-        .get_mut()
-        .write_all(b"invalid\n{\"op\":\"get\",\"key\":[255]}\n")
-        .await
-        .unwrap();
-    for expected in ["error", "missing"] {
-        let reply = timeout(DEADLINE, connection.next_line())
-            .await
-            .unwrap()
             .unwrap()
             .unwrap();
-        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(reply["status"], expected);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"OK\n");
     }
 
-    timeout(
-        DEADLINE,
-        connection.get_mut().write_all(&vec![b'x'; 1024 * 1024]),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        timeout(DEADLINE, connection.next_line())
-            .await
-            .unwrap()
-            .unwrap(),
-        None
-    );
+    for args in [
+        vec!["--aws", "--addr", &addr],
+        vec!["--table", "dynamite"],
+        vec!["--addr", "0.0.0.0:7345"],
+    ] {
+        let output = timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_dynamite-cli"))
+                .args(args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+    }
+}
 
-    let output = run_cli(addr, b"put live yes\nget live\nexit\n").await;
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"OK\nyes\n");
-    stop_shard(&mut server).await;
+async fn capture_put(listener: &TcpListener) -> (String, Value) {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut authorization = String::new();
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            match name.to_ascii_lowercase().as_str() {
+                "authorization" => authorization = value.trim().to_owned(),
+                "content-length" => length = Some(value.trim().parse().unwrap()),
+                _ => {}
+            }
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    stream.read_exact(&mut body).await.unwrap();
+    stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    (authorization, serde_json::from_slice(&body).unwrap())
 }

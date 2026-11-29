@@ -1,21 +1,19 @@
+mod dynamodb;
 mod shard;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use protocol::{DEFAULT_ADDR, MAX_REQUEST_BYTES, Request, Response, encode_line};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    sync::watch,
-    task::JoinSet,
-};
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use protocol::DEFAULT_ADDR;
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
 use shard::Shard;
 
 #[derive(Parser)]
-#[command(about = "Serve a local Dynamite shard over loopback TCP")]
+#[command(about = "Serve a DynamoDB-compatible endpoint over loopback HTTP")]
 struct Args {
     db_path: PathBuf,
     #[arg(long, default_value_t = DEFAULT_ADDR)]
@@ -59,10 +57,21 @@ async fn main() -> Result<()> {
                     Err(error) => break Err(error),
                 };
                 let shard = Arc::clone(&shard);
-                let shutdown = shutdown.clone();
+                let mut shutdown = shutdown.clone();
                 connections.spawn(async move {
-                    if let Err(error) = serve(&shard, connection, shutdown).await {
-                        eprintln!("Connection closed: {error:#}");
+                    let service = service_fn(|request| async {
+                        Ok::<_, Infallible>(dynamodb::handle(&shard, request).await)
+                    });
+                    let connection = http1::Builder::new()
+                        .serve_connection(TokioIo::new(connection), service);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {},
+                        result = connection => {
+                            if let Err(error) = result {
+                                eprintln!("Connection closed: {error:#}");
+                            }
+                        }
                     }
                 });
             }
@@ -76,63 +85,4 @@ async fn main() -> Result<()> {
         }
     }
     result
-}
-
-async fn serve(
-    shard: &Shard,
-    mut connection: TcpStream,
-    mut shutdown: watch::Receiver<()>,
-) -> Result<()> {
-    let (read, mut write) = connection.split();
-    let mut reader = BufReader::new(read);
-    let mut line = Vec::new();
-
-    loop {
-        line.clear();
-        let mut frame = (&mut reader).take(MAX_REQUEST_BYTES as u64);
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            result = frame.read_until(b'\n', &mut line) => { result?; }
-        }
-        if line.last() != Some(&b'\n') {
-            break;
-        }
-
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => apply(shard, request)
-                .await
-                .unwrap_or_else(|error| Response::Error {
-                    message: error.to_string(),
-                }),
-            Err(error) => Response::Error {
-                message: format!("Invalid request: {error}"),
-            },
-        };
-        let reply = encode_line(&response)?;
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            result = write.write_all(&reply) => result?,
-        }
-    }
-    Ok(())
-}
-
-async fn apply(shard: &Shard, request: Request) -> Result<Response, shard::Error> {
-    let response = match request {
-        Request::Put { key, value } => {
-            shard.put(&key, &value).await?;
-            Response::Ok
-        }
-        Request::Get { key } => match shard.get(&key).await? {
-            Some(value) => Response::Value { value },
-            None => Response::Missing,
-        },
-        Request::Delete { key } => {
-            shard.delete(&key).await?;
-            Response::Ok
-        }
-    };
-    Ok(response)
 }

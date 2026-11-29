@@ -1,30 +1,52 @@
 mod command;
 
-use std::io;
+use std::{io, ops::ControlFlow};
 
 use anyhow::{Context, Result, ensure};
-use tokio::{io::BufReader, net::TcpStream};
+use aws_sdk_dynamodb::{
+    Client, Config,
+    config::{BehaviorVersion, Credentials, Region},
+};
+use clap::Parser;
+use protocol::{DEFAULT_ADDR, TABLE_NAME};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let addr = command::address();
-    ensure!(
-        addr.ip().is_loopback(),
-        "--addr must use a loopback address"
-    );
-    let connection = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("Could not connect to shard at {addr}"))?;
-    let mut connection = BufReader::new(connection);
-    eprintln!("Connected to {addr}. Type help for commands.");
+    let args = command::StartupArgs::parse();
+    let table = args.table.as_deref().unwrap_or(TABLE_NAME);
+    let client = if args.aws {
+        let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+        eprintln!("Using AWS DynamoDB table {table}. Type help for commands.");
+        Client::new(&config)
+    } else {
+        let addr = args.addr.unwrap_or(DEFAULT_ADDR);
+        ensure!(
+            addr.ip().is_loopback(),
+            "--addr must use a loopback address"
+        );
+        let endpoint = format!("http://{addr}");
+        let config = Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                "dynamite-local",
+                "dynamite-local",
+                None,
+                None,
+                "Dynamite",
+            ))
+            .endpoint_url(&endpoint)
+            .build();
+        eprintln!("Using Dynamite at {endpoint}. Type help for commands.");
+        Client::from_conf(config)
+    };
 
     for line in io::stdin().lines() {
         let line = line.context("Could not read command")?;
-        if command::execute_line(&mut connection, &line)
-            .await?
-            .is_break()
-        {
-            break;
+        match command::execute_line(&client, table, &line).await {
+            Ok(ControlFlow::Break(())) => break,
+            Ok(ControlFlow::Continue(())) => {}
+            Err(error) => eprintln!("{error:#}"),
         }
     }
     Ok(())

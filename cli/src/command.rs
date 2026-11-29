@@ -1,18 +1,22 @@
 use std::{net::SocketAddr, ops::ControlFlow};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use aws_sdk_dynamodb::{Client, types::AttributeValue};
 use clap::{Parser, Subcommand};
-use protocol::{DEFAULT_ADDR, MAX_REQUEST_BYTES, Request, Response, encode_line};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-};
+use protocol::{KEY_ATTRIBUTE, VALUE_ATTRIBUTE};
 
 #[derive(Parser)]
-#[command(about = "Connect to a local Dynamite shard and read commands from stdin")]
-struct StartupArgs {
-    #[arg(long, default_value_t = DEFAULT_ADDR)]
-    addr: SocketAddr,
+#[command(about = "Read item commands from stdin and send them to Dynamite or AWS DynamoDB")]
+pub(super) struct StartupArgs {
+    /// Use a different local loopback address (default: 127.0.0.1:7345).
+    #[arg(long, conflicts_with = "aws")]
+    pub(super) addr: Option<SocketAddr>,
+    /// Use AWS DynamoDB with the standard AWS configuration and credentials.
+    #[arg(long)]
+    pub(super) aws: bool,
+    /// Use an existing AWS table (default: dynamite).
+    #[arg(long, requires = "aws")]
+    pub(super) table: Option<String>,
 }
 
 #[derive(Parser)]
@@ -41,16 +45,13 @@ enum Command {
         #[arg(allow_hyphen_values = true)]
         key: String,
     },
-    /// Close the connection and exit.
+    /// Exit the CLI.
     Exit,
 }
 
-pub(super) fn address() -> SocketAddr {
-    StartupArgs::parse().addr
-}
-
 pub(super) async fn execute_line(
-    connection: &mut BufReader<TcpStream>,
+    client: &Client,
+    table: &str,
     line: &str,
 ) -> Result<ControlFlow<()>> {
     let line = line.trim();
@@ -64,43 +65,47 @@ pub(super) async fn execute_line(
             return Ok(ControlFlow::Continue(()));
         }
     };
-    let request = match input.command {
-        Command::Put { key, value } => Request::Put {
-            key: key.into_bytes(),
-            value: value.into_bytes(),
-        },
-        Command::Get { key } => Request::Get {
-            key: key.into_bytes(),
-        },
-        Command::Delete { key } => Request::Delete {
-            key: key.into_bytes(),
-        },
+    match input.command {
+        Command::Put { key, value } => {
+            client
+                .put_item()
+                .table_name(table)
+                .item(KEY_ATTRIBUTE, AttributeValue::S(key))
+                .item(VALUE_ATTRIBUTE, AttributeValue::S(value))
+                .send()
+                .await
+                .context("PutItem failed")?;
+            println!("OK");
+        }
+        Command::Get { key } => {
+            let output = client
+                .get_item()
+                .table_name(table)
+                .key(KEY_ATTRIBUTE, AttributeValue::S(key))
+                .send()
+                .await
+                .context("GetItem failed")?;
+            if let Some(item) = output.item() {
+                let value = item
+                    .get(VALUE_ATTRIBUTE)
+                    .and_then(|value| value.as_s().ok())
+                    .context("Item is missing its string `value` attribute")?;
+                println!("{value}");
+            } else {
+                println!("(missing)");
+            }
+        }
+        Command::Delete { key } => {
+            client
+                .delete_item()
+                .table_name(table)
+                .key(KEY_ATTRIBUTE, AttributeValue::S(key))
+                .send()
+                .await
+                .context("DeleteItem failed")?;
+            println!("OK");
+        }
         Command::Exit => return Ok(ControlFlow::Break(())),
-    };
-    let frame = encode_line(&request)?;
-    if frame.len() > MAX_REQUEST_BYTES {
-        eprintln!("Request exceeds the {MAX_REQUEST_BYTES}-byte limit");
-        return Ok(ControlFlow::Continue(()));
-    }
-    connection
-        .get_mut()
-        .write_all(&frame)
-        .await
-        .context("Could not send request")?;
-    let mut reply = Vec::new();
-    connection
-        .read_until(b'\n', &mut reply)
-        .await
-        .context("Could not read response")?;
-    ensure!(
-        reply.last() == Some(&b'\n'),
-        "Shard disconnected before sending a complete response"
-    );
-    match serde_json::from_slice(&reply).context("Invalid response from shard")? {
-        Response::Ok => println!("OK"),
-        Response::Value { value } => println!("{}", String::from_utf8_lossy(&value)),
-        Response::Missing => println!("(missing)"),
-        Response::Error { message } => eprintln!("{message}"),
     }
     Ok(ControlFlow::Continue(()))
 }

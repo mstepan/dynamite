@@ -2,9 +2,9 @@
 
 <img src="docs/images/dynamite.jpg" alt="Bundle of red dynamite sticks" width="420">
 
-Dynamite is a DynamoDB-inspired database written in Rust. It runs one local key-value shard backed by `redb`. A separate interactive CLI connects over loopback TCP using newline-delimited JSON.
+Dynamite is a DynamoDB-inspired database written in Rust. It runs one local shard backed by `redb` and serves DynamoDB requests over loopback HTTP. The interactive CLI uses the official AWS SDK for Rust.
 
-The long-term goal is for Dynamite to be a full replacement for AWS DynamoDB, so applications can use it with their existing DynamoDB clients and workflows. The first compatibility milestone targets item reads and writes on one preconfigured table.
+The long-term goal is for Dynamite to be a full replacement for AWS DynamoDB, so applications can use it with their existing DynamoDB clients and workflows.
 
 ## Getting started
 
@@ -18,7 +18,7 @@ cargo nextest run --workspace --locked
 
 ## Run a local shard
 
-Start the shard in one terminal. It opens or creates `shard.db` and listens on `127.0.0.1:7345`.
+Start the shard in one terminal. It opens or creates `shard.db` and listens at `http://127.0.0.1:7345`.
 
 ```sh
 cargo run --bin dynamite-shard -- shard.db
@@ -38,15 +38,48 @@ help
 exit
 ```
 
-Keys are single text tokens and values can contain spaces. Enter `help put` for help with a specific command. The client's `exit` command closes only its connection. Press Ctrl+C in the shard terminal to shut down the server. Use the same file path to reopen it.
+Keys are single text tokens and values can contain spaces. Enter `help put` for help with a specific command. Enter `exit` to leave the CLI or press Ctrl+C in the shard terminal to shut down the server. Use the same file path to reopen it.
 
 To use a different loopback address, pass `--listen` to `dynamite-shard` and `--addr` to `dynamite-cli`.
+
+## Connect with the AWS SDK for Rust
+
+Dynamite provides one preconfigured table named `dynamite` with a string partition key named `key`. This milestone supports unconditional `PutItem`, `GetItem`, and `DeleteItem` with string attributes. The CLI stores its text in the string attribute `value`. Table creation, discovery, and DynamoDB expressions are future milestones.
+
+```rust
+use aws_sdk_dynamodb::{Client, Config, config::{BehaviorVersion, Credentials, Region}};
+use aws_sdk_dynamodb::types::AttributeValue;
+
+let client = Client::from_conf(
+    Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("local", "local", None, None, "local"))
+        .endpoint_url("http://127.0.0.1:7345")
+        .build(),
+);
+let reply = client.get_item()
+    .table_name("dynamite")
+    .key("key", AttributeValue::S("user:42".into()))
+    .send()
+    .await?;
+```
+
+The local endpoint relies on loopback access and accepts dummy credentials. To use the CLI with AWS, select an existing table whose entire primary key is the string partition key `key`. The CLI uses the standard AWS region and credential configuration. Omitting `--table` selects `dynamite`.
+
+```sh
+cargo run --bin dynamite-cli -- --aws --table my-table
+```
+
+## Upgrade an existing shard file
+
+Back up the file before first opening it with the HTTP shard. The upgrade converts legacy UTF-8 key-value records to `key` and `value` string attributes in one durable transaction. An incompatible record aborts the upgrade and leaves the original records available. To run the old shard binary again, restore a pre-upgrade backup.
 
 ## Workspace
 
 - [`core-db`](core-db/) runs the shard server and owns its storage.
 - [`cli`](cli/) runs the interactive client.
-- [`protocol`](protocol/) defines the JSON messages shared by both binaries.
+- [`protocol`](protocol/) defines the default address and table schema names shared by both binaries.
 
 Successful `put` and `delete` calls return after the storage transaction commits durably. The storage crash-recovery test kills a writer after it acknowledges mutations. The end-to-end test runs both binaries, restarts the shard, and verifies persistence through the CLI.
 

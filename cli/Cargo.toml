@@ -6,11 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aws-config = "1"
+aws-sdk-dynamodb = "1"
 clap.workspace = true
 protocol.workspace = true
-serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["process", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
