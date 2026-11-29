@@ -16,7 +16,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 memchr = "2"
-num-bigint = "0.4"
+num-bigint = "0.5"
 redb = "5.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
