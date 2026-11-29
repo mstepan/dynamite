@@ -26,6 +26,9 @@ use tokio::{
 
 use shard::Shard;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 type Shutdown<'a> = Pin<&'a mut dyn Future<Output = io::Result<()>>>;
 type Accept = dyn FnMut(&mut TaskContext<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>>;
 

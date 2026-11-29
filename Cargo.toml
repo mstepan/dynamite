@@ -9,7 +9,18 @@ rust-version = "1.100.1"
 [workspace.dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6", features = ["derive"] }
+mimalloc = "0.1"
 serde_json = "1.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.1"
+
+# Link-time optimization (LTO) enables inlining and other optimizations across
+# crate boundaries.
+# LTO can improve runtime performance by 5–15% on some workloads and can
+# noticeably increase link time. The actual speedup depends on the workload.
+# Thin LTO links faster. Fat LTO takes longer to link and can sometimes yield
+# slightly better runtime performance.
+[profile.release]
+lto = "fat"
+codegen-units = 1

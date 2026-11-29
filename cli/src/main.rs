@@ -13,6 +13,9 @@ use aws_sdk_dynamodb::{
 };
 use clap::Parser;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const DEFAULT_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7345));
 
 #[tokio::main(flavor = "current_thread")]
