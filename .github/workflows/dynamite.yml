@@ -1,4 +1,4 @@
-name: Coverage
+name: Dynamite CI
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  coverage:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -21,6 +21,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.137,cargo-llvm-cov@0.9.1
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo nextest run --workspace --locked
       - name: Require 100% line and region coverage
         run: >-
           cargo llvm-cov nextest --workspace --locked --no-cfg-coverage
