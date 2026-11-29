@@ -6,7 +6,7 @@ use serde::{
 };
 use serde_json::{Value, json};
 
-use super::keys::{Invalid, KeyAttribute, KeySchema, Scalar};
+use super::keys::{Invalid, KeyAttribute, KeySchema, ScalarAttributeType};
 
 struct Object<T>(T);
 
@@ -60,7 +60,7 @@ struct Throughput {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct Definition {
     attribute_name: String,
-    attribute_type: Scalar,
+    attribute_type: ScalarAttributeType,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +103,7 @@ pub(super) struct ListTables {
 
 impl CreateTable {
     pub(super) fn validate(self) -> Result<(String, Table), Invalid> {
-        validate_name(&self.table_name)?;
+        validate_table_name(&self.table_name)?;
         let (partition, sort) = match self.key_schema.as_slice() {
             [
                 Object(
@@ -191,7 +191,7 @@ impl CreateTable {
 impl ListTables {
     pub(super) fn validate(self) -> Result<(Option<String>, usize), Invalid> {
         if let Some(start) = &self.exclusive_start_table_name {
-            validate_name(start)?;
+            validate_table_name(start)?;
         }
         let limit = self.limit.unwrap_or(100);
         if !(1..=100).contains(&limit) {
@@ -230,15 +230,16 @@ impl Table {
     }
 }
 
-pub(super) fn validate_name(name: &str) -> Result<(), Invalid> {
-    if !(3..=255).contains(&name.len())
-        || !name
+pub(super) fn validate_table_name(name: &str) -> Result<(), Invalid> {
+    if (3..=255).contains(&name.len())
+        && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
     {
-        return Err(Invalid(
+        Ok(())
+    } else {
+        Err(Invalid(
             "Table name must contain 3 to 255 letters, digits, dots, underscores, or hyphens",
-        ));
+        ))
     }
-    Ok(())
 }

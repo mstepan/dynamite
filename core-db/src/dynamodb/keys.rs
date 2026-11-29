@@ -3,26 +3,34 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-pub(crate) type Item = BTreeMap<String, Attribute>;
+const MAX_ITEM_SIZE: usize = 400 * 1024;
+
+pub(crate) type Item = BTreeMap<String, AttributeValue>;
 
 #[derive(Deserialize, Serialize)]
-pub(crate) enum Attribute {
-    S(String),
-    N(String),
-    B(String),
+pub(crate) enum AttributeValue {
+    #[serde(rename = "S")]
+    Str(String),
+    #[serde(rename = "N")]
+    Number(String),
+    #[serde(rename = "B")]
+    Binary(String),
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
-pub(crate) enum Scalar {
-    S,
-    N,
-    B,
+pub(crate) enum ScalarAttributeType {
+    #[serde(rename = "S")]
+    Str,
+    #[serde(rename = "N")]
+    Number,
+    #[serde(rename = "B")]
+    Binary,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct KeyAttribute {
     pub(crate) name: String,
-    pub(crate) scalar: Scalar,
+    pub(crate) scalar: ScalarAttributeType,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,9 +65,13 @@ impl KeySchema {
 impl KeyAttribute {
     fn encode(&self, item: &Item, limit: usize) -> Result<Vec<u8>, Invalid> {
         let bytes = match (self.scalar, item.get(&self.name)) {
-            (Scalar::S, Some(Attribute::S(value))) => value.as_bytes().to_vec(),
-            (Scalar::B, Some(Attribute::B(value))) => binary(value)?,
-            (Scalar::N, Some(Attribute::N(value))) => number(value)?.0.into_bytes(),
+            (ScalarAttributeType::Str, Some(AttributeValue::Str(value))) => {
+                value.as_bytes().to_vec()
+            }
+            (ScalarAttributeType::Binary, Some(AttributeValue::Binary(value))) => binary(value)?,
+            (ScalarAttributeType::Number, Some(AttributeValue::Number(value))) => {
+                number(value)?.0.into_bytes()
+            }
             (_, None) => return Err(Invalid("Missing primary key attribute")),
             _ => {
                 return Err(Invalid(
@@ -84,16 +96,16 @@ pub(crate) fn normalize_item(item: &mut Item) -> Result<(), Invalid> {
         }
         size += name.len()
             + match value {
-                Attribute::S(value) => value.len(),
-                Attribute::B(value) => binary(value)?.len(),
-                Attribute::N(value) => {
+                AttributeValue::Str(value) => value.len(),
+                AttributeValue::Binary(value) => binary(value)?.len(),
+                AttributeValue::Number(value) => {
                     let (normalized, digits) = number(value)?;
                     *value = normalized;
                     digits.div_ceil(2) + 1
                 }
             };
     }
-    if size > 400 * 1024 {
+    if size > MAX_ITEM_SIZE {
         return Err(Invalid("Item exceeds 400 KiB"));
     }
     Ok(())

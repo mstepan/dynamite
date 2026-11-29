@@ -172,7 +172,7 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
         }
         Some("DynamoDB_20120810.DescribeTable") => {
             let TableName { table_name } = decode(&body)?;
-            tables::validate_name(&table_name)?;
+            tables::validate_table_name(&table_name)?;
             let table = shard.describe(table_name.clone()).await?;
             Ok(json!({"Table": table.description(table_name, "ACTIVE")}))
         }
@@ -193,19 +193,19 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
         }
         Some("DynamoDB_20120810.DeleteTable") => {
             let TableName { table_name } = decode(&body)?;
-            tables::validate_name(&table_name)?;
+            tables::validate_table_name(&table_name)?;
             let table = shard.delete_table(table_name.clone()).await?;
             Ok(json!({"TableDescription": table.description(table_name, "DELETING")}))
         }
         Some("DynamoDB_20120810.PutItem") => {
             let request: PutItem = decode(&body)?;
-            tables::validate_name(&request.table_name)?;
+            tables::validate_table_name(&request.table_name)?;
             shard.put(request.table_name, request.item).await?;
             Ok(json!({}))
         }
         Some("DynamoDB_20120810.GetItem") => {
             let request: GetItem = decode(&body)?;
-            tables::validate_name(&request.table_name)?;
+            tables::validate_table_name(&request.table_name)?;
             match shard.get(request.table_name, request.key).await? {
                 Some(item) => Ok(json!({"Item": item})),
                 None => Ok(json!({})),
@@ -213,7 +213,7 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
         }
         Some("DynamoDB_20120810.DeleteItem") => {
             let request: DeleteItem = decode(&body)?;
-            tables::validate_name(&request.table_name)?;
+            tables::validate_table_name(&request.table_name)?;
             shard.delete(request.table_name, request.key).await?;
             Ok(json!({}))
         }
