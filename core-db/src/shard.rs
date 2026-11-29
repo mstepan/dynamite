@@ -13,10 +13,9 @@ use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableHandle,
     WriteTransaction,
 };
-use serde_json::Value;
 use tokio::task::spawn_blocking;
 
-use crate::dynamodb::{Invalid, Item, Table, normalize_item};
+use crate::dynamodb::{Invalid, Item, Table, Write};
 
 const CATALOG: TableDefinition<&str, &str> = TableDefinition::new("catalog_v1");
 // Both previous formats used this name with a different type.
@@ -32,6 +31,8 @@ pub(crate) enum Error {
     AlreadyExists,
     #[error("The item table is missing from storage")]
     MissingItems,
+    #[error("The conditional request failed")]
+    ConditionFailed(Option<Item>),
     #[error(transparent)]
     Invalid(#[from] Invalid),
     #[error(transparent)]
@@ -126,7 +127,7 @@ impl Shard {
         .await
     }
 
-    pub(crate) async fn get(&self, name: String, key: Item) -> Result<Option<Value>, Error> {
+    pub(crate) async fn get(&self, name: String, key: Item) -> Result<Option<Item>, Error> {
         self.read(move |transaction| {
             storage(transaction.open_table(CATALOG)).and_then(|catalog| {
                 let key = find_table(&catalog, &name)?.key.encode(&key, true)?;
@@ -142,27 +143,38 @@ impl Shard {
         .await
     }
 
-    pub(crate) async fn put(&self, name: String, item: Item) -> Result<(), Error> {
-        self.write_item(name, item, false).await
-    }
-
-    pub(crate) async fn delete(&self, name: String, key: Item) -> Result<(), Error> {
-        self.write_item(name, key, true).await
-    }
-
-    async fn write_item(&self, name: String, mut item: Item, delete: bool) -> Result<(), Error> {
+    pub(crate) async fn write_item(
+        &self,
+        name: String,
+        input: Item,
+        write: Write,
+    ) -> Result<Option<Item>, Error> {
         self.write(move |transaction| {
             storage(transaction.open_table(CATALOG)).and_then(|catalog| {
-                let key = find_table(&catalog, &name)?.key.encode(&item, delete)?;
+                let key = find_table(&catalog, &name)?
+                    .key
+                    .encode(&input, write.key_only())?;
                 storage(transaction.open_table(items_table(&items_name(&name)))).and_then(
                     |mut items| {
-                        if delete {
-                            storage(items.remove(key.as_slice())).map(|_| ())
+                        let old = if write.needs_old() {
+                            storage(items.get(key.as_slice())).and_then(|entry| {
+                                entry
+                                    .map(|item| serde_json::from_str(item.value()))
+                                    .transpose()
+                                    .map_err(Error::from)
+                            })?
                         } else {
-                            normalize_item(&mut item)?;
-                            let item = serde_json::to_string(&item)
-                                .expect("item attributes serialize to JSON");
-                            storage(items.insert(key.as_slice(), item.as_str())).map(|_| ())
+                            None
+                        };
+                        let (new, returned) = write.run(input, old)?;
+                        match new {
+                            Some(new) => {
+                                let json = serde_json::to_string(&new)
+                                    .expect("item attributes serialize to JSON");
+                                storage(items.insert(key.as_slice(), json.as_str()))
+                                    .map(|_| returned)
+                            }
+                            None => storage(items.remove(key.as_slice())).map(|_| returned),
                         }
                     },
                 )

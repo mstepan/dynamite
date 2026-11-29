@@ -1,3 +1,5 @@
+mod expressions;
+mod items;
 mod keys;
 mod tables;
 
@@ -7,73 +9,18 @@ use hyper::{
     body::{Bytes, Incoming},
     header::CONTENT_TYPE,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::shard::{Error, Shard};
 
+pub(crate) use items::Write;
+use items::{DeleteItem, GetItem, PutItem, UpdateItem};
 pub(crate) use keys::{Invalid, Item, normalize_item};
 pub(crate) use tables::Table;
 use tables::{CreateTable, ListTables, TableName};
 
 const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-
-#[derive(Default, Deserialize)]
-#[serde(try_from = "String")]
-struct NoReturn;
-
-impl TryFrom<String> for NoReturn {
-    type Error = Invalid;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value == "NONE" {
-            Ok(Self)
-        } else {
-            Err(Invalid("Only the NONE return option is supported"))
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct PutItem {
-    table_name: String,
-    item: Item,
-    #[serde(default, rename = "ReturnValues")]
-    _return_values: NoReturn,
-    #[serde(default, rename = "ReturnConsumedCapacity")]
-    _return_consumed_capacity: NoReturn,
-    #[serde(default, rename = "ReturnItemCollectionMetrics")]
-    _return_item_collection_metrics: NoReturn,
-    #[serde(default, rename = "ReturnValuesOnConditionCheckFailure")]
-    _return_values_on_condition_check_failure: NoReturn,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct GetItem {
-    table_name: String,
-    key: Item,
-    #[serde(default, rename = "ConsistentRead")]
-    _consistent_read: bool,
-    #[serde(default, rename = "ReturnConsumedCapacity")]
-    _return_consumed_capacity: NoReturn,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct DeleteItem {
-    table_name: String,
-    key: Item,
-    #[serde(default, rename = "ReturnValues")]
-    _return_values: NoReturn,
-    #[serde(default, rename = "ReturnConsumedCapacity")]
-    _return_consumed_capacity: NoReturn,
-    #[serde(default, rename = "ReturnItemCollectionMetrics")]
-    _return_item_collection_metrics: NoReturn,
-    #[serde(default, rename = "ReturnValuesOnConditionCheckFailure")]
-    _return_values_on_condition_check_failure: NoReturn,
-}
 
 enum ApiError {
     Validation(String),
@@ -106,6 +53,16 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
 pub(super) async fn handle(shard: &Shard, request: Request<Incoming>) -> Response<Full<Bytes>> {
     let (status, body) = match execute(shard, request).await {
         Ok(body) => (StatusCode::OK, body),
+        Err(ApiError::Shard(Error::ConditionFailed(item))) => {
+            let mut response = json!({
+                "__type": "ConditionalCheckFailedException",
+                "message": "The conditional request failed",
+            });
+            if let Some(item) = item {
+                response["Item"] = json!(item);
+            }
+            (StatusCode::BAD_REQUEST, response)
+        }
         Err(error) => {
             let (status, kind, message) = match error {
                 ApiError::Validation(message) => {
@@ -197,26 +154,10 @@ async fn execute(shard: &Shard, request: Request<Incoming>) -> Result<Value, Api
             let table = shard.delete_table(table_name.clone()).await?;
             Ok(json!({"TableDescription": table.description(table_name, "DELETING")}))
         }
-        Some("DynamoDB_20120810.PutItem") => {
-            let request: PutItem = decode(&body)?;
-            tables::validate_table_name(&request.table_name)?;
-            shard.put(request.table_name, request.item).await?;
-            Ok(json!({}))
-        }
-        Some("DynamoDB_20120810.GetItem") => {
-            let request: GetItem = decode(&body)?;
-            tables::validate_table_name(&request.table_name)?;
-            match shard.get(request.table_name, request.key).await? {
-                Some(item) => Ok(json!({"Item": item})),
-                None => Ok(json!({})),
-            }
-        }
-        Some("DynamoDB_20120810.DeleteItem") => {
-            let request: DeleteItem = decode(&body)?;
-            tables::validate_table_name(&request.table_name)?;
-            shard.delete(request.table_name, request.key).await?;
-            Ok(json!({}))
-        }
+        Some("DynamoDB_20120810.PutItem") => decode::<PutItem>(&body)?.execute(shard).await,
+        Some("DynamoDB_20120810.GetItem") => decode::<GetItem>(&body)?.execute(shard).await,
+        Some("DynamoDB_20120810.DeleteItem") => decode::<DeleteItem>(&body)?.execute(shard).await,
+        Some("DynamoDB_20120810.UpdateItem") => decode::<UpdateItem>(&body)?.execute(shard).await,
         _ => Err(ApiError::UnknownOperation),
     }
 }

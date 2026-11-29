@@ -586,3 +586,41 @@ async fn sdk_manages_tables_and_composite_items() {
     );
     stop_shard(&mut server).await;
 }
+
+#[tokio::test]
+async fn sdk_reads_update_attributes_and_conditional_failure_items() {
+    use aws_sdk_dynamodb::types::{ReturnValue, ReturnValuesOnConditionCheckFailure};
+
+    let dir = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&dir.path().join("shard.db")).await;
+    let client = sdk(addr);
+    create_text_table(&client).await;
+    let update = || {
+        client
+            .update_item()
+            .table_name(TEXT_TABLE)
+            .key("key", AttributeValue::S("record".into()))
+            .condition_expression("attribute_not_exists(flag)")
+            .update_expression("SET flag = :flag")
+            .expression_attribute_values(":flag", AttributeValue::Bool(true))
+            .return_values(ReturnValue::UpdatedNew)
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+    };
+    let response = update().send().await.unwrap();
+    assert_eq!(
+        response.attributes().unwrap().get("flag"),
+        Some(&AttributeValue::Bool(true))
+    );
+    let error = update().send().await.unwrap_err().into_service_error();
+    let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(
+        error,
+    ) = error
+    else {
+        panic!("expected a typed conditional failure");
+    };
+    assert_eq!(
+        error.item().unwrap().get("flag"),
+        Some(&AttributeValue::Bool(true))
+    );
+    stop_shard(&mut server).await;
+}

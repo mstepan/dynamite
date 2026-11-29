@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-const MAX_ITEM_SIZE: usize = 400 * 1024;
+pub(super) const MAX_ITEM_SIZE: usize = 400 * 1024;
+pub(super) const MAX_DOCUMENT_LEVELS: usize = 32;
 
 pub(crate) type Item = BTreeMap<String, AttributeValue>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) enum AttributeValue {
     #[serde(rename = "S")]
     Str(String),
@@ -15,6 +16,20 @@ pub(crate) enum AttributeValue {
     Number(String),
     #[serde(rename = "B")]
     Binary(String),
+    #[serde(rename = "BOOL")]
+    Bool(bool),
+    #[serde(rename = "NULL")]
+    Null(bool),
+    #[serde(rename = "M")]
+    Map(Item),
+    #[serde(rename = "L")]
+    List(Vec<Self>),
+    #[serde(rename = "SS")]
+    Strings(Vec<String>),
+    #[serde(rename = "NS")]
+    Numbers(Vec<String>),
+    #[serde(rename = "BS")]
+    Binaries(Vec<String>),
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -87,37 +102,72 @@ impl KeyAttribute {
 }
 
 pub(crate) fn normalize_item(item: &mut Item) -> Result<(), Invalid> {
-    let mut size = 0;
-    for (name, value) in item {
-        if !(1..65536).contains(&name.len()) {
-            return Err(Invalid(
-                "Attribute names must contain 1 to 65,535 UTF-8 bytes",
-            ));
-        }
-        size += name.len()
-            + match value {
-                AttributeValue::Str(value) => value.len(),
-                AttributeValue::Binary(value) => binary(value)?.len(),
-                AttributeValue::Number(value) => {
-                    let (normalized, digits) = number(value)?;
-                    *value = normalized;
-                    digits.div_ceil(2) + 1
-                }
-            };
-    }
-    if size > MAX_ITEM_SIZE {
+    if map_size(item, 0)? > MAX_ITEM_SIZE {
         return Err(Invalid("Item exceeds 400 KiB"));
     }
     Ok(())
 }
 
-fn binary(value: &str) -> Result<Vec<u8>, Invalid> {
+fn map_size(item: &mut Item, depth: usize) -> Result<usize, Invalid> {
+    item.iter_mut().try_fold(0, |size, (name, value)| {
+        if !(1..65536).contains(&name.len()) {
+            return Err(Invalid(
+                "Attribute names must contain 1 to 65,535 UTF-8 bytes",
+            ));
+        }
+        Ok(size + name.len() + value.normalize(depth)?)
+    })
+}
+
+impl AttributeValue {
+    pub(super) fn normalize(&mut self, depth: usize) -> Result<usize, Invalid> {
+        if depth >= MAX_DOCUMENT_LEVELS {
+            return Err(Invalid("Documents may have at most 32 attribute levels"));
+        }
+        Ok(match self {
+            Self::Str(value) => value.len(),
+            Self::Binary(value) => binary(value)?.len(),
+            Self::Number(value) => normalize_number(value)?,
+            Self::Bool(_) | Self::Null(true) => 1,
+            Self::Null(false) => return Err(Invalid("NULL must be true")),
+            Self::Map(map) => 3 + map.len() + map_size(map, depth + 1)?,
+            Self::List(list) => list.iter_mut().try_fold(3, |size, value| {
+                Ok(size + 1 + value.normalize(depth + 1)?)
+            })?,
+            Self::Strings(set) => normalize_set(set, |value| Ok(value.len()))?,
+            Self::Numbers(set) => normalize_set(set, normalize_number)?,
+            Self::Binaries(set) => normalize_set(set, |value| Ok(binary(value)?.len()))?,
+        })
+    }
+}
+
+fn normalize_set(
+    set: &mut [String],
+    size_of: fn(&mut String) -> Result<usize, Invalid>,
+) -> Result<usize, Invalid> {
+    let size = set
+        .iter_mut()
+        .try_fold(0, |size, value| Ok(size + size_of(value)?))?;
+    set.sort_unstable();
+    if set.is_empty() || set.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Invalid("Sets must be nonempty and contain distinct values"));
+    }
+    Ok(size)
+}
+
+fn normalize_number(value: &mut String) -> Result<usize, Invalid> {
+    let (normalized, digits) = number(value)?;
+    *value = normalized;
+    Ok(digits.div_ceil(2) + 1)
+}
+
+pub(super) fn binary(value: &str) -> Result<Vec<u8>, Invalid> {
     STANDARD
         .decode(value)
         .map_err(|_| Invalid("Invalid base64 Binary attribute"))
 }
 
-fn number(value: &str) -> Result<(String, usize), Invalid> {
+pub(super) fn number(value: &str) -> Result<(String, usize), Invalid> {
     const INVALID_NUMBER: Invalid =
         Invalid("Number must be a decimal within DynamoDB's precision and range");
 

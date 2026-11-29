@@ -265,7 +265,7 @@ async fn validates_requests_before_accessing_storage() {
         ),
         (
             "PutItem",
-            json!({"TableName": "dynamite", "Item": key, "ReturnValues": "ALL_OLD"}),
+            json!({"TableName": "dynamite", "Item": key, "ReturnValues": "ALL_NEW"}),
             "ValidationException",
         ),
     ] {
@@ -324,6 +324,9 @@ async fn reports_corrupt_item_and_recovers_after_a_connection_error() {
     let (status, error) = call(addr, "GetItem", lookup.clone()).await;
     assert_eq!(status, 500);
     assert_eq!(error["__type"], "InternalServerError");
+    let mut conditional = lookup.clone();
+    conditional["ConditionExpression"] = json!("attribute_exists(flag)");
+    assert_eq!(call(addr, "DeleteItem", conditional).await.0, 500);
     assert_eq!(call(addr, "DeleteItem", lookup.clone()).await.0, 200);
     assert_eq!(call(addr, "GetItem", lookup).await, (200, json!({})));
     stop_shard(&mut server).await;
@@ -835,6 +838,292 @@ async fn reports_missing_item_table_without_losing_its_catalog_entry() {
     assert_eq!(
         call(addr, "ListTables", json!({})).await,
         (200, json!({"TableNames": ["records"]}))
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn reads_and_writes_document_attributes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("doc.db")).await;
+    create_text_table(addr, "documents").await;
+    let key = json!({"key":{"S":"one"}});
+    let item = json!({
+        "key":{"S":"one"},
+        "document":{"M":{"list":{"L":[{"BOOL":true},{"NULL":true}]}}},
+        "strings":{"SS":["a","b"]},
+        "numbers":{"NS":["1","2"]},
+        "bytes":{"BS":["AA==","AQ=="]}
+    });
+    assert_eq!(
+        call(
+            addr,
+            "PutItem",
+            json!({"TableName":"documents","Item":item})
+        )
+        .await,
+        (200, json!({}))
+    );
+    let invalid = json!({"key":{"S":"one"}, "numbers":{"NS":["1","1.0"]}});
+    assert_eq!(
+        call(
+            addr,
+            "PutItem",
+            json!({"TableName":"documents","Item":invalid})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(addr, "GetItem", json!({"TableName":"documents","Key":key})).await,
+        (200, json!({"Item":item}))
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn projects_nested_document_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("doc.db")).await;
+    create_text_table(addr, "documents").await;
+    let item = json!({"key":{"S":"one"}, "doc":{"M":{"a.b":{"S":"selected"}, "list":{"L":[{"N":"1"},{"N":"2"}]}}}});
+    assert_eq!(
+        call(
+            addr,
+            "PutItem",
+            json!({"TableName":"documents","Item":item})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        call(
+            addr,
+            "GetItem",
+            json!({
+                "TableName":"documents", "Key":{"key":{"S":"one"}},
+                "ProjectionExpression":"doc.#field, doc.#items[1], absent",
+                "ExpressionAttributeNames":{"#field":"a.b","#items":"list"}
+            })
+        )
+        .await,
+        (
+            200,
+            json!({"Item":{"doc":{"M":{"a.b":{"S":"selected"},"list":{"L":[{"N":"2"}]}}}}})
+        )
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn conditional_update_is_atomic_and_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("items.db");
+    let (mut server, addr) = start_shard(&path).await;
+    create_text_table(addr, "records").await;
+    let request = json!({
+        "TableName":"records", "Key":{"key":{"S":"one"}},
+        "UpdateExpression":"SET #counter = :initial",
+        "ConditionExpression":"attribute_not_exists(#counter)",
+        "ExpressionAttributeNames":{"#counter":"counter"},
+        "ExpressionAttributeValues":{":initial":{"N":"1"}},
+        "ReturnValues":"ALL_NEW", "ReturnValuesOnConditionCheckFailure":"ALL_OLD"
+    });
+    let (first, second) = tokio::join!(
+        call(addr, "UpdateItem", request.clone()),
+        call(addr, "UpdateItem", request)
+    );
+    let (winner, loser) = if first.0 == 200 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let item = json!({"key":{"S":"one"},"counter":{"N":"1"}});
+    assert_eq!(winner, (200, json!({"Attributes":item})));
+    assert_eq!(loser.0, 400);
+    assert_eq!(loser.1["__type"], "ConditionalCheckFailedException");
+    assert_eq!(loser.1["Item"], item);
+    stop_shard(&mut server).await;
+    let (mut server, addr) = start_shard(&path).await;
+    assert_eq!(
+        call(
+            addr,
+            "GetItem",
+            json!({"TableName":"records","Key":{"key":{"S":"one"}}})
+        )
+        .await,
+        (200, json!({"Item":item}))
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn returns_requested_old_and_new_attributes_and_preserves_failed_items() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_text_table(addr, "records").await;
+    let item = json!({
+        "key":{"S":"one"},
+        "doc":{"M":{"a":{"N":"1"},"b":{"N":"2"}}},
+        "flag":{"BOOL":true},
+    });
+    let key = json!({"key":{"S":"one"}});
+    let mut put = json!({"TableName":"records", "Item":item, "ReturnValues":"ALL_OLD"});
+    assert_eq!(call(addr, "PutItem", put.clone()).await, (200, json!({})));
+    put["ConditionExpression"] = json!("attribute_exists(flag)");
+    assert_eq!(
+        call(addr, "PutItem", put).await,
+        (200, json!({"Attributes":item}))
+    );
+
+    let mut update = json!({
+        "TableName":"records", "Key":key, "UpdateExpression":"SET doc.a = :value",
+        "ExpressionAttributeValues":{":value":{"N":"3"}}, "ReturnValues":"UPDATED_OLD",
+    });
+    assert_eq!(
+        call(addr, "UpdateItem", update.clone()).await,
+        (200, json!({"Attributes":{"doc":{"M":{"a":{"N":"1"}}}}}))
+    );
+    update["ReturnValues"] = json!("UPDATED_NEW");
+    let new = json!({"M":{"a":{"N":"3"}}});
+    assert_eq!(
+        call(addr, "UpdateItem", update).await,
+        (200, json!({"Attributes":{"doc":new}}))
+    );
+    assert_eq!(call(addr, "UpdateItem", json!({
+        "TableName":"records", "Key":key, "UpdateExpression":"REMOVE doc.a", "ReturnValues":"NONE",
+    })).await, (200, json!({})));
+    let previous = json!({"key":{"S":"one"},"doc":{"M":{"b":{"N":"2"}}},"flag":{"BOOL":true}});
+    assert_eq!(
+        call(
+            addr,
+            "UpdateItem",
+            json!({
+                "TableName":"records","Key":key,"UpdateExpression":"SET flag = :flag",
+                "ExpressionAttributeValues":{":flag":{"BOOL":true}},"ReturnValues":"ALL_OLD",
+                "ReturnConsumedCapacity":"NONE",
+            })
+        )
+        .await,
+        (200, json!({"Attributes":previous}))
+    );
+    let updated = json!({"key":{"S":"one"},"doc":{"M":{"b":{"N":"2"}}},"flag":{"BOOL":true}});
+
+    let mut delete = json!({
+        "TableName":"records", "Key":key,
+        "ConditionExpression":"attribute_not_exists(flag)",
+        "ReturnValues":"ALL_OLD","ReturnValuesOnConditionCheckFailure":"NONE",
+    });
+    let (status, error) = call(addr, "DeleteItem", delete.clone()).await;
+    assert_eq!(status, 400);
+    assert_eq!(error["__type"], "ConditionalCheckFailedException");
+    assert!(error.get("Item").is_none());
+    delete["ConditionExpression"] = json!("attribute_exists(flag)");
+    assert_eq!(
+        call(addr, "DeleteItem", delete).await,
+        (200, json!({"Attributes":updated}))
+    );
+    assert_eq!(
+        call(
+            addr,
+            "UpdateItem",
+            json!({"TableName":"records", "Key":key, "ReturnValues":"ALL_NEW"})
+        )
+        .await,
+        (200, json!({"Attributes":key}))
+    );
+    assert_eq!(
+        call(addr, "UpdateItem", json!({"TableName":"records", "Key":{"key":{"S":"two"}}, "UpdateExpression":"REMOVE doc.x", "ReturnValues":"ALL_NEW"})).await,
+        (200, json!({}))
+    );
+    assert_eq!(
+        call(
+            addr,
+            "GetItem",
+            json!({"TableName":"records", "Key":{"key":{"S":"two"}}})
+        )
+        .await,
+        (200, json!({}))
+    );
+    stop_shard(&mut server).await;
+}
+
+#[tokio::test]
+async fn rejects_invalid_item_expressions_without_mutation() {
+    let temp = tempdir().unwrap();
+    let (mut server, addr) = start_shard(&temp.path().join("items.db")).await;
+    create_text_table(addr, "records").await;
+    let item = json!({"key":{"S":"one"},"flag":{"BOOL":true}});
+    let key = json!({"key":{"S":"one"}});
+    assert_eq!(
+        call(addr, "PutItem", json!({"TableName":"records","Item":item}))
+            .await
+            .0,
+        200
+    );
+    for (operation, body) in [
+        (
+            "UpdateItem",
+            json!({"TableName":"records","UpdateExpression":"REMOVE flag"}),
+        ),
+        (
+            "GetItem",
+            json!({"TableName":"records","Key":key,"ProjectionExpression":"flag, flag.x"}),
+        ),
+        (
+            "GetItem",
+            json!({"TableName":"records","Key":key,"ExpressionAttributeNames":{"#extra":"unused"}}),
+        ),
+        (
+            "PutItem",
+            json!({"TableName":"records","Item":item,"ConditionExpression":"attribute_exists("}),
+        ),
+        (
+            "PutItem",
+            json!({"TableName":"records","Item":item,"ReturnValues":"bad"}),
+        ),
+        (
+            "DeleteItem",
+            json!({"TableName":"records","Key":key,"ReturnValuesOnConditionCheckFailure":"bad"}),
+        ),
+        (
+            "DeleteItem",
+            json!({"TableName":"records","Key":key,"ConditionExpression":"flag ="}),
+        ),
+        (
+            "DeleteItem",
+            json!({"TableName":"records","Key":key,"ReturnConsumedCapacity":"TOTAL"}),
+        ),
+        (
+            "PutItem",
+            json!({"TableName":"records","Item":item,"ExpressionAttributeNames":{"#extra":"unused"}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName":"records","Key":key,"UpdateExpression":"SET a = :v","ExpressionAttributeValues":{":v":{"S":"x".repeat(400*1024 - 5)}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName":"records","Key":key,"UpdateExpression":"REMOVE #key","ExpressionAttributeNames":{"#key":"key"}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName":"records","Key":key,"UpdateExpression":"SET flag = :flag, doc.a = :flag","ExpressionAttributeValues":{":flag":{"BOOL":false}}}),
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName":"records","Key":key,"UpdateExpression":"SET flag = :undefined"}),
+        ),
+    ] {
+        let (status, error) = call(addr, operation, body).await;
+        assert_eq!(status, 400);
+        assert_eq!(error["__type"], "ValidationException");
+    }
+    assert_eq!(
+        call(addr, "GetItem", json!({"TableName":"records","Key":key})).await,
+        (200, json!({"Item":item}))
     );
     stop_shard(&mut server).await;
 }

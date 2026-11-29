@@ -231,7 +231,7 @@ async fn acknowledged_mutations_survive_writer_process_kill() {
     for (name, value) in [("inserted", "value"), ("overwritten", "new")] {
         assert_eq!(
             shard.get(TABLE.into(), key(name)).await.unwrap(),
-            Some(json!({"key": {"S": name}, "value": {"S": value}}))
+            Some(item(name, value))
         );
     }
     assert_eq!(shard.get(TABLE.into(), key("deleted")).await.unwrap(), None);
@@ -251,7 +251,11 @@ async fn writer_process() {
     shard.create(TABLE.into(), text_table()).await.unwrap();
     shard.create("removed".into(), text_table()).await.unwrap();
     shard
-        .put("removed".into(), item("stale", "value"))
+        .write_item(
+            "removed".into(),
+            item("stale", "value"),
+            super::Write::unconditional(false),
+        )
         .await
         .unwrap();
     shard.delete_table("removed".into()).await.unwrap();
@@ -261,9 +265,23 @@ async fn writer_process() {
         ("overwritten", "new"),
         ("deleted", "value"),
     ] {
-        shard.put(TABLE.into(), item(name, value)).await.unwrap();
+        shard
+            .write_item(
+                TABLE.into(),
+                item(name, value),
+                super::Write::unconditional(false),
+            )
+            .await
+            .unwrap();
     }
-    shard.delete(TABLE.into(), key("deleted")).await.unwrap();
+    shard
+        .write_item(
+            TABLE.into(),
+            key("deleted"),
+            super::Write::unconditional(true),
+        )
+        .await
+        .unwrap();
 
     println!("DYNAMITE_WRITES_ACKNOWLEDGED");
     std::io::stdout().flush().unwrap();

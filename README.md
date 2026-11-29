@@ -83,7 +83,7 @@ Other containers on `dynamite-net` can use `http://dynamite:7345` as the DynamoD
 
 ## Connect with the AWS SDK for Rust
 
-Dynamite supports `CreateTable`, `DescribeTable`, `ListTables`, `DeleteTable`, and unconditional `PutItem`, `GetItem`, and `DeleteItem`. A table has a partition key and may have a sort key. Each can be String, Number, or Binary. The example creates a table with a String partition key and a Number sort key, then writes an item.
+Dynamite supports `CreateTable`, `DescribeTable`, `ListTables`, `DeleteTable`, `PutItem`, `GetItem`, `UpdateItem`, and `DeleteItem`. Item writes support condition expressions and DynamoDB return values. `GetItem` supports projection expressions. Items can contain scalars, maps, lists, and sets. A table has a partition key and may have a sort key. Each can be String, Number, or Binary. The example creates a table with a String partition key and a Number sort key, then writes an item.
 ```rust
 use aws_sdk_dynamodb::{Client, Config, config::{BehaviorVersion, Credentials, Region}};
 use aws_sdk_dynamodb::types::{
@@ -147,5 +147,6 @@ Future milestones will explore Raft for per-shard replication, a consistent hash
 - [Local shard CLI design](docs/superpowers/specs/2026-11-29-local-shard-cli-design.md)
 - [Shard and client workspace design](docs/superpowers/specs/2026-11-29-shard-client-workspace-design.md)
 - [DynamoDB item API design](docs/superpowers/specs/2026-11-29-dynamodb-item-api-design.md)
+- [DynamoDB item types and expressions](docs/superpowers/specs/2026-11-29-item-expressions-design.md)
 - [Named tables on a single shard](docs/superpowers/specs/2026-11-29-single-shard-tables-design.md)
 - [DynamoDB paper](https://www.usenix.org/system/files/atc22-elhemali.pdf)
